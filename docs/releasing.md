@@ -1,6 +1,9 @@
 # Releasing agentrail-go
 
-The module is prepared as version 0.5.0: one setup, `New`, which runs beside
+The module is prepared as version 0.5.1, which changes only the copied
+collector contract (`testdata/sdk-contract.json`, argus #1025): the collector
+now also leaves out the CloudFront, Fastly and Akamai header names, and this
+SDK, which sends every name, changes nothing it sends. 0.5.0 made one setup, `New`, which runs beside
 Sentry, Datadog and the application's own OpenTelemetry. Agentrail's current span
 lives under a context key of its own, so the application's OpenTelemetry span is
 never cleared, and calls keep the application's trace headers (an allowed
@@ -44,12 +47,12 @@ production deployment are separate operator steps; the build does not perform th
 2. Merge the SDK branch into the GitHub repository and run CI. Before tagging,
    run the real receiver gate against the deployed-code revision locally with
    disposable PostgreSQL. Confirm the compatibility matrix against the client.
-3. Confirm `Version` in `options.go` is `0.5.0`, then create and push annotated tag
-   `v0.5.0`. The release workflow verifies formatting/build/vet/race tests,
+3. Confirm `Version` in `options.go` is `0.5.1`, then create and push annotated tag
+   `v0.5.1`. The release workflow verifies formatting/build/vet/race tests,
    vulnerability checks and a separate consumer module before creating the
    GitHub release. Enable GitHub Actions with workflow permission to write releases.
 4. Go modules are distributed from version-control tags: there is no npm publish
-   or package registry token. Verify `go list -m github.com/agentrail-co/agentrail-go@v0.5.0`
+   or package registry token. Verify `go list -m github.com/agentrail-co/agentrail-go@v0.5.1`
    and `go get` from a fresh project after the public tag exists. The local
    consumer gate verifies an unpublished module through a temporary file proxy;
    it does not prove public proxy availability or a published tag.
