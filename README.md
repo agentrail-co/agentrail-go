@@ -88,6 +88,46 @@ Complete programs: [HTTP server](https://github.com/agentrail-co/agentrail-go/bl
 [MCP server](https://github.com/agentrail-co/agentrail-go/blob/main/examples/mcp/main.go),
 [beside OpenTelemetry](https://github.com/agentrail-co/agentrail-go/blob/main/coexistence/examples/beside-otel/main.go).
 
+## Actor Trust
+
+Create a server-side client with your workspace API secret. Pass the incoming
+request context so a cancelled signup also cancels its checkpoint.
+
+```go
+trust, err := agentrail.NewTrustClient(agentrail.TrustClientOptions{
+    SecretKey: os.Getenv("AGENTRAIL_SECRET_KEY"),
+})
+if err != nil { return err }
+input := agentrail.ExtractTrustRequest(r)
+input.Surface, input.Checkpoint = "api", "signup"
+outcome, err := trust.EvaluateCheckpoint(r.Context(), input)
+if err != nil { return err } // includes *TrustClientConfigError on HTTP 401/403
+if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(guidance.Status)
+    return json.NewEncoder(w).Encode(guidance.Body)
+}
+```
+
+The default deadline is 400 ms. A transient failure or invalid verdict yields
+`Degraded: true` and allows the request. Use `EffectiveTrustAction` for custom
+enforcement. Shadow recommendations always allow. To include an owner claim
+link in the JSON guidance, pass `TrustGuidanceOptions{ClaimURL: claimURL}`.
+
+Extraction uses the connection peer by default. Set `TrustRequestOptions.IP`
+to a verified client address, or enable `TrustedProxyHeaders` behind a proxy
+that overwrites those headers. The helper forwards a valid self-test marker
+and actor cookie on the checkpoint. CLI requests can carry the optional
+`started_by` token and the `mid` string, also accepted as `machine_id` (a salted 64-character lowercase
+hex digest). For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
+get the session protocol and capability names.
+
+Use `VerifyTrustWebhook(rawBody, signatureHeader, secrets)` before decoding a
+webhook. Supply the exact received bytes and the `X-Agentrail-Trust-Signature`
+header. During the 24-hour rotation window, pass both active secrets and remove
+the previous one when its grace period ends. Delivery timestamps have a separate
+five-minute tolerance.
+
 ## Beside Sentry, Datadog and OpenTelemetry
 
 A server that already runs Sentry, Datadog or its own OpenTelemetry uses the same
