@@ -6,7 +6,7 @@ func EffectiveTrustAction(outcome TrustOutcome) string {
 	if !outcome.Enforced || outcome.Degraded {
 		return "allow"
 	}
-	return outcome.Verdict
+	return outcome.RecommendedAction
 }
 
 type TrustGuidanceOptions struct {

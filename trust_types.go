@@ -71,7 +71,7 @@ type TrustOutcome struct {
 	Rung                  int           `json:"rung"`
 	RiskLevel             string        `json:"riskLevel"`
 	Confidence            string        `json:"confidence"`
-	Verdict               string        `json:"recommendedAction"`
+	RecommendedAction     string        `json:"recommendedAction"`
 	Signals               []string      `json:"signals"`
 	Reasons               []TrustReason `json:"reasons"`
 	MatchedRule           *TrustRule    `json:"matchedRule"`

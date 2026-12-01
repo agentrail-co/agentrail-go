@@ -16,6 +16,8 @@ type TrustRequestOptions struct {
 	IP string
 	// Enable only behind a proxy which overwrites client-supplied address headers.
 	TrustedProxyHeaders bool
+	// Enable only when no reverse proxy or load balancer sits in front of this server.
+	TrustPeerAddress bool
 }
 
 func trustText(s string, limit int) string {
@@ -33,11 +35,13 @@ func trustIP(r *http.Request, opt TrustRequestOptions) string {
 			xff, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
 			candidates = append(candidates, r.Header.Get("CF-Connecting-IP"), xff, r.Header.Get("X-Real-IP"))
 		}
-		peer := r.RemoteAddr
-		if host, _, err := net.SplitHostPort(peer); err == nil {
-			peer = host
+		if opt.TrustPeerAddress {
+			peer := r.RemoteAddr
+			if host, _, err := net.SplitHostPort(peer); err == nil {
+				peer = host
+			}
+			candidates = append(candidates, peer)
 		}
-		candidates = append(candidates, peer)
 	}
 	for _, s := range candidates {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && addr.Zone() == "" {

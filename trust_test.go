@@ -36,7 +36,7 @@ func TestTrustCheckpointContract(t *testing.T) {
 				if r.URL.Path != "/v1/trust/checkpoints" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer synthetic" {
 					t.Errorf("incorrect checkpoint request: %s %s", r.Method, r.URL.Path)
 				}
-				io.WriteString(w, tc.body)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
 			client, err := NewTrustClient(TrustClientOptions{SecretKey: "synthetic", Endpoint: server.URL, Timeout: time.Second})
@@ -44,8 +44,8 @@ func TestTrustCheckpointContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			o, err := client.EvaluateCheckpoint(context.Background(), TrustCheckpointInput{Surface: "api", Checkpoint: "signup"})
-			if err != nil || tc.valid == o.Degraded || tc.valid && o.Verdict != "require_owner_claim" || !tc.valid && o.Verdict != "allow" {
-				t.Fatalf("valid=%v degraded=%v action=%s err=%v", tc.valid, o.Degraded, o.Verdict, err)
+			if err != nil || tc.valid == o.Degraded || tc.valid && o.RecommendedAction != "require_owner_claim" || !tc.valid && o.RecommendedAction != "allow" {
+				t.Fatalf("valid=%v degraded=%v action=%s err=%v", tc.valid, o.Degraded, o.RecommendedAction, err)
 			}
 		})
 	}
@@ -65,7 +65,7 @@ func TestTrustFailurePolicy(t *testing.T) {
 		if status != 503 && (!errors.As(err, &refused) || refused.Status != status) {
 			t.Fatalf("HTTP %d: missing config error: %v", status, err)
 		}
-		if status == 503 && (err != nil || !o.Degraded || o.Verdict != "allow") {
+		if status == 503 && (err != nil || !o.Degraded || o.RecommendedAction != "allow") {
 			t.Fatal("server failure did not allow")
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -77,17 +77,20 @@ func TestTrustFailurePolicy(t *testing.T) {
 	}
 }
 
-// This fails if forwarded addresses override the peer without explicit opt-in.
+// This fails if forwarded or peer addresses are read without explicit opt-in.
 func TestTrustExtraction(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://example.com/?agentrail_self_test=", nil)
 	r.RemoteAddr = "[2001:db8::1]:42"
 	r.Header.Set("X-Forwarded-For", "192.0.2.1, 192.0.2.2")
 	r.Header.Set("MCP-Protocol-Version", "2025-03-26")
 	machine := strings.Repeat("a", 64)
-	r.Header.Set(cliHeaderName, `v=1, sdk="x", cli="example", run="00000000-0000-0000-0000-000000000001", seq=1, ses="00000000000000000000000000000000", sesfrom=agent, mode=agent, started_by=agent, mid="`+machine+`"`)
+	r.Header.Set(cliHeaderName, `v=1, sdk="x", cli="example", run="00000000-0000-0000-0000-000000000001", seq=1, ses="00000000000000000000000000000000", sesfrom=agent, mode=agent, mid="`+machine+`"`)
 	got := ExtractTrustRequest(r)
-	if got.Request.IP != "2001:db8::1" {
-		t.Fatalf("untrusted proxy address accepted: %s", got.Request.IP)
+	if got.Request.IP != "" {
+		t.Fatalf("untrusted address accepted by default: %s", got.Request.IP)
+	}
+	if ExtractTrustRequest(r, TrustRequestOptions{TrustPeerAddress: true}).Request.IP != "2001:db8::1" {
+		t.Fatal("opted-in peer address ignored")
 	}
 	if got.Request.CLIMachineID != machine || got.Request.CLIStartedBy != "agent" || got.Request.MCPProtocolVersion != "2025-03-26" {
 		t.Fatalf("missing request metadata: %+v", got.Request)
@@ -107,7 +110,7 @@ func TestTrustExtraction(t *testing.T) {
 
 // This fails if a shadow recommendation is returned to the agent as enforced.
 func TestTrustGuidance(t *testing.T) {
-	o := TrustOutcome{Verdict: "require_owner_claim"}
+	o := TrustOutcome{RecommendedAction: "require_owner_claim"}
 	if FormatAgentTrustResponse(o) != nil {
 		t.Fatal("shadow recommendation enforced")
 	}
@@ -156,7 +159,7 @@ func TestTrustInFlightCancellation(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() {
 		o, err := c.EvaluateCheckpoint(ctx, TrustCheckpointInput{})
-		done <- err == nil && o.Degraded && o.Verdict == "allow"
+		done <- err == nil && o.Degraded && o.RecommendedAction == "allow"
 	}()
 	select {
 	case <-entered:

@@ -36,7 +36,7 @@ const (
 // character).
 type cliHeader struct {
 	sdkVersion, cli, cliVersion, run, session, sessionFrom, mode string
-	startedBy, machineID                                         string
+	machineID                                                    string
 	agent, agentVersion, command                                 string
 	sequence                                                     int64
 	evidence                                                     []string
@@ -140,14 +140,7 @@ func readCLIHeader(values []string) (cliHeader, bool) {
 	checks = append(checks, ok)
 	h.mode, ok = tokenOf(d, "mode", "agent", "ci", "interactive", "non-interactive")
 	checks = append(checks, ok)
-	// The JS CLI writes mid. The Python SDK also reads machine_id.
 	h.machineID, _ = stringOf(d, "mid", cliMachineID, true)
-	if _, present := d.Get("mid"); !present {
-		h.machineID, _ = stringOf(d, "machine_id", cliMachineID, true)
-	}
-	if _, present := d.Get("started_by"); present {
-		h.startedBy, _ = tokenOf(d, "started_by", "agent", "ci", "terminal", "script")
-	}
 	sequence, _ := itemOf(d, "seq")
 	seq, isInteger := sequence.(int64)
 	checks = append(checks, isInteger && seq >= 1 && seq <= cliMaxInteger)
@@ -205,15 +198,14 @@ func CLITrustRequestFacts(values []string) TrustRequestFacts {
 	if !ok {
 		return TrustRequestFacts{}
 	}
-	if h.startedBy == "" {
-		switch h.mode {
-		case "agent", "ci":
-			h.startedBy = h.mode
-		case "interactive":
-			h.startedBy = "terminal"
-		case "non-interactive":
-			h.startedBy = "script"
-		}
+	var startedBy string
+	switch h.mode {
+	case "agent", "ci":
+		startedBy = h.mode
+	case "interactive":
+		startedBy = "terminal"
+	case "non-interactive":
+		startedBy = "script"
 	}
-	return TrustRequestFacts{CLIStartedBy: h.startedBy, CLIMachineID: h.machineID}
+	return TrustRequestFacts{CLIStartedBy: startedBy, CLIMachineID: h.machineID}
 }

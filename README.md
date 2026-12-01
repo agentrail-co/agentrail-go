@@ -114,11 +114,12 @@ The default deadline is 400 ms. A transient failure or invalid verdict yields
 enforcement. Shadow recommendations always allow. To include an owner claim
 link in the JSON guidance, pass `TrustGuidanceOptions{ClaimURL: claimURL}`.
 
-Extraction uses the connection peer by default. Set `TrustRequestOptions.IP`
-to a verified client address, or enable `TrustedProxyHeaders` behind a proxy
-that overwrites those headers. The helper forwards a valid self-test marker
-and actor cookie on the checkpoint. CLI requests can carry the optional
-`started_by` token and the `mid` string, also accepted as `machine_id` (a salted 64-character lowercase
+Extraction does not trust client IP headers or `r.RemoteAddr` by default. Set
+`TrustRequestOptions.IP` to a verified client address, enable
+`TrustedProxyHeaders` behind a proxy that overwrites those headers, or enable
+`TrustPeerAddress` when nothing stands in front of the server. The helper
+forwards a valid self-test marker and actor cookie on the checkpoint. CLI
+requests can carry the optional `mid` string (a salted 64-character lowercase
 hex digest). For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
 get the session protocol and capability names.
 
