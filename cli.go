@@ -16,12 +16,13 @@ import (
 const cliHeaderName = "X-Agentrail-Cli"
 
 var (
-	cliText     = regexp.MustCompile(`^[\x20-\x7e]{1,64}$`)
-	cliCommand  = regexp.MustCompile(`^[\x20-\x7e]{1,128}$`)
-	cliRun      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	cliSession  = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	cliAgent    = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
-	cliVariable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	cliText      = regexp.MustCompile(`^[\x20-\x7e]{1,64}$`)
+	cliCommand   = regexp.MustCompile(`^[\x20-\x7e]{1,128}$`)
+	cliRun       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	cliSession   = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	cliAgent     = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
+	cliMachineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	cliVariable  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 )
 
 // The largest Integer RFC 9651 holds, and the most evidence a header names.
@@ -35,6 +36,7 @@ const (
 // character).
 type cliHeader struct {
 	sdkVersion, cli, cliVersion, run, session, sessionFrom, mode string
+	machineID                                                    string
 	agent, agentVersion, command                                 string
 	sequence                                                     int64
 	evidence                                                     []string
@@ -138,6 +140,7 @@ func readCLIHeader(values []string) (cliHeader, bool) {
 	checks = append(checks, ok)
 	h.mode, ok = tokenOf(d, "mode", "agent", "ci", "interactive", "non-interactive")
 	checks = append(checks, ok)
+	h.machineID, _ = stringOf(d, "mid", cliMachineID, true)
 	sequence, _ := itemOf(d, "seq")
 	seq, isInteger := sequence.(int64)
 	checks = append(checks, isInteger && seq >= 1 && seq <= cliMaxInteger)
@@ -185,4 +188,24 @@ func cliAttributes(hashKey string, h cliHeader) []attribute.KeyValue {
 		}
 	}
 	return attrs
+}
+
+// CLITrustRequestFacts reads the journey CLI header for use on a checkpoint.
+// A machine ID is the CLI's locally salted digest. The raw session and header
+// contents never enter the checkpoint request.
+func CLITrustRequestFacts(values []string) TrustRequestFacts {
+	h, ok := readCLIHeader(values)
+	if !ok {
+		return TrustRequestFacts{}
+	}
+	var startedBy string
+	switch h.mode {
+	case "agent", "ci":
+		startedBy = h.mode
+	case "interactive":
+		startedBy = "terminal"
+	case "non-interactive":
+		startedBy = "script"
+	}
+	return TrustRequestFacts{CLIStartedBy: startedBy, CLIMachineID: h.machineID}
 }
