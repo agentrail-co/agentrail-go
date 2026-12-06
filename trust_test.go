@@ -64,8 +64,8 @@ func TestTrustFailurePolicy(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		o, err = c.EvaluateCheckpoint(ctx, TrustCheckpointInput{})
-		if err != nil || !o.Degraded {
-			t.Fatal("cancelled request did not degrade")
+		if !errors.Is(err, context.Canceled) || o.Degraded {
+			t.Fatal("caller cancellation was not returned")
 		}
 	}
 }
@@ -74,7 +74,7 @@ func TestTrustFailurePolicy(t *testing.T) {
 func TestTrustExtraction(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://example.com/?agentrail_self_test=", nil)
 	r.RemoteAddr = "[2001:db8::1]:42"
-	r.Header.Set("X-Forwarded-For", "192.0.2.1, 192.0.2.2")
+	r.Header.Set("X-Forwarded-For", "203.0.113.9, 192.0.2.1")
 	r.Header.Set("MCP-Protocol-Version", "2025-03-26")
 	machine := strings.Repeat("a", 64)
 	r.Header.Set(cliHeaderName, `v=1, sdk="x", cli="example", run="00000000-0000-0000-0000-000000000001", seq=1, ses="00000000000000000000000000000000", sesfrom=agent, mode=agent, mid="`+machine+`"`)
@@ -92,7 +92,7 @@ func TestTrustExtraction(t *testing.T) {
 	if err != nil || strings.Contains(string(wire), "selfTestToken") {
 		t.Fatal("empty token serialized")
 	}
-	if ExtractTrustRequest(r, TrustRequestOptions{TrustedProxyHeaders: true}).Request.IP != "192.0.2.1" {
+	if ExtractTrustRequest(r, TrustRequestOptions{TrustedProxyHops: 1}).Request.IP != "192.0.2.1" {
 		t.Fatal("trusted proxy ignored")
 	}
 	r.Header.Set("x-agentrail-self-test", "test-example")
@@ -132,7 +132,7 @@ func TestTrustInFlightCancellation(t *testing.T) {
 	done := make(chan bool, 1)
 	go func() {
 		o, err := c.EvaluateCheckpoint(ctx, TrustCheckpointInput{})
-		done <- err == nil && o.Degraded && o.RecommendedAction == "allow"
+		done <- errors.Is(err, context.Canceled) && !o.Degraded
 	}()
 	select {
 	case <-entered:
@@ -146,7 +146,10 @@ func TestTrustInFlightCancellation(t *testing.T) {
 		t.Fatal("checkpoint ignored caller cancellation")
 	}
 	if !<-done {
-		t.Fatal("cancelled checkpoint did not allow")
+		t.Fatal("cancelled checkpoint did not return cancellation")
+	}
+	if len(c.pending) != 0 {
+		t.Fatal("cancelled checkpoint was queued")
 	}
 }
 
@@ -266,5 +269,58 @@ func TestTrustGrantRevalidation(t *testing.T) {
 	missing, err := lookup()
 	if err != nil || missing.Grant != nil || missing.Degraded {
 		t.Fatalf("missing response: %+v %v", missing, err)
+	}
+}
+
+func TestTrustReplayDropsPermanentFailures(t *testing.T) {
+	for _, status := range []int{400, 404, 413, 422, 200} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var code atomic.Int32
+			code.Store(503)
+			var calls atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(int(code.Load()))
+				io.WriteString(w, "malformed verdict")
+			}))
+			defer s.Close()
+			c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
+			ctx := context.Background()
+			input := TrustCheckpointInput{Surface: TrustSurfaceAPI, Checkpoint: TrustCheckpointSignup}
+			if out, err := c.Checkpoint(ctx, input); err != nil || !out.Degraded {
+				t.Fatalf("expected transient fallback: %+v %v", out, err)
+			}
+			code.Store(int32(status))
+			c.FlushPendingReplays(ctx)
+			if out, err := c.Checkpoint(ctx, input); err != nil || !out.Degraded {
+				t.Fatalf("expected permanent fallback: %+v %v", out, err)
+			}
+			if flushed := c.FlushPendingReplays(ctx); flushed != 0 || calls.Load() != 3 {
+				t.Fatalf("permanent failure was replayed: sent=%d calls=%d", flushed, calls.Load())
+			}
+		})
+	}
+}
+
+func TestTrustGrantInvalidationAndCancellation(t *testing.T) {
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"accountHash":"hash","accountKind":"user","state":"granted","version":1,"effectiveTier":null,"reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer s.Close()
+	c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
+	ctx := context.Background()
+	if out, err := c.GetGrant(ctx, "account"); err != nil || out.Grant == nil || out.FromCache {
+		t.Fatalf("initial lookup: %+v %v", out, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if out, err := c.GetGrant(canceled, "account"); !errors.Is(err, context.Canceled) || out.Grant != nil {
+		t.Fatalf("canceled cached lookup: %+v %v", out, err)
+	}
+	c.InvalidateGrantByHash("hash")
+	if out, err := c.GetGrant(ctx, "account"); err != nil || out.Grant == nil || out.FromCache || calls.Load() != 2 {
+		t.Fatalf("lookup after revocation: %+v %v (%d calls)", out, err, calls.Load())
 	}
 }

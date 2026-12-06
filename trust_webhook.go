@@ -31,7 +31,7 @@ func VerifyTrustWebhook(payload []byte, headers http.Header, secrets []string, o
 		if options[0].Now != nil {
 			now = options[0].Now
 		}
-		if options[0].Tolerance != 0 {
+		if options[0].Tolerance > 0 {
 			tolerance = options[0].Tolerance
 		}
 	}

@@ -125,7 +125,6 @@ const (
 	TrustCheckpointCredentialCreated     TrustCheckpointKind = "credential_created"
 	TrustCheckpointOAuthClientRegistered TrustCheckpointKind = "oauth_client_registered"
 	TrustCheckpointAccountJoined         TrustCheckpointKind = "account_joined"
-	TrustCheckpointQuotaGrant            TrustCheckpointKind = "quota_grant"
 )
 
 type TrustAccountKind = string

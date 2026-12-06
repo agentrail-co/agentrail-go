@@ -16,8 +16,12 @@ import (
 type TrustRequestOptions struct {
 	// IP is the caller-resolved address and takes precedence over any headers.
 	IP string
-	// Enable only behind a proxy which overwrites client-supplied address headers.
+	// Deprecated: configure explicit proxy trust with TrustedProxyHops or TrustCloudflareHeader.
 	TrustedProxyHeaders bool
+	// Number of trusted proxies that append to X-Forwarded-For.
+	TrustedProxyHops int
+	// Enable only if your edge verifies that Cloudflare supplied the header.
+	TrustCloudflareHeader bool
 	// Enable only when no reverse proxy or load balancer sits in front of this server.
 	TrustPeerAddress bool
 }
@@ -33,9 +37,14 @@ func trustText(s string, limit int) string {
 func trustIP(r *http.Request, opt TrustRequestOptions) string {
 	candidates := []string{opt.IP}
 	if opt.IP == "" {
-		if opt.TrustedProxyHeaders {
-			xff, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
-			candidates = append(candidates, r.Header.Get("CF-Connecting-IP"), xff, r.Header.Get("X-Real-IP"))
+		if opt.TrustCloudflareHeader {
+			candidates = append(candidates, r.Header.Get("CF-Connecting-IP"))
+		}
+		if opt.TrustedProxyHops > 0 {
+			parts := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+			if index := len(parts) - opt.TrustedProxyHops; index >= 0 {
+				candidates = append(candidates, parts[index])
+			}
 		}
 		if opt.TrustPeerAddress {
 			peer := r.RemoteAddr
@@ -47,7 +56,7 @@ func trustIP(r *http.Request, opt TrustRequestOptions) string {
 	}
 	for _, s := range candidates {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && addr.Zone() == "" {
-			return addr.String()
+			return addr.Unmap().String()
 		}
 	}
 	return ""
@@ -68,7 +77,7 @@ func ExtractTrustRequest(r *http.Request, options ...TrustRequestOptions) TrustC
 	if startedBy := r.Header.Get("X-Agentrail-CLI-Started-By"); oneOf(startedBy, "agent", "ci", "terminal", "script") {
 		facts.CLIStartedBy = startedBy
 	}
-	if id := trustText(r.Header.Get("X-Agentrail-CLI-Machine-Id"), 128); id != "" {
+	if id := trustText(r.Header.Get("X-Agentrail-CLI-Machine-Id"), 128); cliMachineID.MatchString(id) {
 		facts.CLIMachineID = id
 	}
 	facts.Signature = trustText(strings.Join(r.Header.Values("Signature"), ", "), 4096)
@@ -125,11 +134,16 @@ func (c *TrustClient) resolveTrustRequest(ctx context.Context, input TrustCheckp
 	if incoming == nil {
 		return input
 	}
-	trusted := c.options.TrustedProxyHeaders
-	if input.TrustedProxyHeaders != nil {
-		trusted = *input.TrustedProxyHeaders
+	opt := TrustRequestOptions{
+		TrustedProxyHops:      c.options.TrustedProxyHops,
+		TrustCloudflareHeader: c.options.TrustCloudflareHeader,
+		TrustPeerAddress:      c.options.TrustPeerAddress,
 	}
-	extracted := ExtractTrustRequest(incoming, TrustRequestOptions{TrustedProxyHeaders: trusted})
+	if input.TrustedProxyHeaders != nil && !*input.TrustedProxyHeaders {
+		opt.TrustedProxyHops = 0
+		opt.TrustCloudflareHeader = false
+	}
+	extracted := ExtractTrustRequest(incoming, opt)
 	if input.ActorToken == "" {
 		input.ActorToken = extracted.ActorToken
 	}

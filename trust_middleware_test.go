@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -32,15 +34,15 @@ func TestTrustMiddlewareObservationsAcrossSurfaces(t *testing.T) {
 		io.WriteString(w, checkpointResponse)
 	}))
 	defer server.Close()
-	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", TrustedProxyHeaders: true})
+	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", TrustedProxyHops: 1})
 	for _, surface := range []TrustSurface{TrustSurfaceBrowser, TrustSurfaceEdge, TrustSurfaceAPI, TrustSurfaceMCP, TrustSurfaceCLI, TrustSurfaceConnector} {
 		request := httptest.NewRequest("POST", "https://example.com/signup?agentrail_test=query", nil)
 		request.AddCookie(&http.Cookie{Name: "agentrail_at", Value: "actor"})
 		request.Header.Set("X-Agentrail-Self-Test", "header")
-		request.Header.Set("X-Forwarded-For", "192.0.2.1, 192.0.2.2")
+		request.Header.Set("X-Forwarded-For", "203.0.113.9, 192.0.2.1")
 		request.Header.Set("User-Agent", "fixture")
 		request.Header.Set("MCP-Protocol-Version", "2025-06-18")
-		request.Header.Set("X-Agentrail-CLI-Machine-Id", "installation")
+		request.Header.Set("X-Agentrail-CLI-Machine-Id", strings.Repeat("a", 64))
 		request.Header.Set("X-Agentrail-CLI-Started-By", "ci")
 		handler := TrustHTTPMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			outcome, err := client.Checkpoint(r.Context(), TrustCheckpointInput{
@@ -57,12 +59,24 @@ func TestTrustMiddlewareObservationsAcrossSurfaces(t *testing.T) {
 			facts := wire.Request
 			if wire.Surface != surface || wire.ActorToken != "actor" || wire.SelfTestToken != "header" ||
 				facts == nil || facts.IP != "192.0.2.1" || facts.UserAgent != "explicit" ||
-				facts.MCPProtocolVersion != "2025-06-18" || facts.CLIMachineID != "installation" ||
+				facts.MCPProtocolVersion != "2025-06-18" || facts.CLIMachineID != strings.Repeat("a", 64) ||
 				facts.CLIStartedBy != "ci" || !slices.Contains(facts.HeaderNames, "cookie") {
 				t.Fatalf("unexpected checkpoint wire input: %+v (%+v)", wire, facts)
 			}
 		default:
 			t.Fatalf("checkpoint %s was never received", surface)
 		}
+	}
+}
+
+func TestCLIMachineNamespace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret")
+	first := cliMachineIDForPath(path, "workspace-a")
+	if !cliMachineID.MatchString(first) || cliMachineIDForPath(path, "workspace-a") != first {
+		t.Fatal("namespace ID must be valid and stable across calls")
+	}
+	other := cliMachineIDForPath(path, "workspace-b")
+	if !cliMachineID.MatchString(other) || first == other {
+		t.Fatal("distinct workspaces must receive distinct IDs")
 	}
 }

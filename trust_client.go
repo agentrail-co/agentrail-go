@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -25,31 +26,35 @@ const (
 type TrustDegradedReason = string
 
 type TrustClientOptions struct {
-	TrustedProxyHeaders bool
-	MaxPendingReplays   int
-	OnDegraded          func(TrustDegradedReason, error)
-	Endpoint            string
-	SecretKey           string
-	HTTPClient          *http.Client
-	Timeout             time.Duration
-	OnError             func(context.Context, CaptureError)
+	TrustedProxyHeaders   bool // Deprecated: configure explicit proxy trust below.
+	TrustedProxyHops      int
+	TrustCloudflareHeader bool
+	TrustPeerAddress      bool
+	MaxPendingReplays     int
+	OnDegraded            func(TrustDegradedReason, error)
+	Endpoint              string
+	SecretKey             string
+	HTTPClient            *http.Client
+	Timeout               time.Duration
+	OnError               func(context.Context, CaptureError)
 }
 
 type TrustClient struct {
-	options   TrustClientOptions
-	client    http.Client
-	configErr error
-	mu        sync.Mutex
-	pending   [][]byte
-	replaying bool
-	inFlight  int
-	grants    map[trustGrantKey]*trustGrantCacheEntry
+	options    TrustClientOptions
+	client     http.Client
+	configErr  error
+	mu         sync.Mutex
+	pending    [][]byte
+	replaying  bool
+	inFlight   int
+	grantEpoch uint64
+	grants     map[trustGrantKey]*trustGrantCacheEntry
 }
 
 type TrustClientConfigError struct{ Status int }
 
 func (e *TrustClientConfigError) Error() string {
-	return fmt.Sprintf("Agentrail refused the checkpoint credential (HTTP %d)", e.Status)
+	return fmt.Sprintf("Agentrail refused the Actor Trust credential (HTTP %d)", e.Status)
 }
 
 func NewTrustClient(options TrustClientOptions) *TrustClient {
@@ -90,8 +95,15 @@ func newTrustClient(options TrustClientOptions) (*TrustClient, error) {
 }
 
 func (c *TrustClient) reportDegraded(ctx context.Context, code string, reason TrustDegradedReason, err error) {
-	if c.options.OnDegraded != nil {
-		c.options.OnDegraded(reason, err)
+	if hook := c.options.OnDegraded; hook != nil {
+		func() {
+			defer func() {
+				if recover() != nil {
+					fmt.Fprintln(os.Stderr, "Agentrail OnDegraded callback panicked")
+				}
+			}()
+			hook(reason, err)
+		}()
 	}
 	if c.options.OnError != nil {
 		Options{OnError: c.options.OnError}.report(suppress(ctx), code, "trust", 1)
@@ -215,6 +227,9 @@ func (c *TrustClient) EvaluateCheckpoint(ctx context.Context, input TrustCheckpo
 
 // Checkpoint evaluates a checkpoint and queues transient failures in memory.
 func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput) (TrustCheckpointOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return TrustOutcome{}, err
+	}
 	if c.configErr != nil {
 		return TrustOutcome{}, c.configErr
 	}
@@ -226,15 +241,24 @@ func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput
 	if err != nil {
 		return TrustOutcome{}, err
 	}
-	outcome, failure, err := c.sendCheckpoint(ctx, body)
+	outcome, failure, retry, err := c.sendCheckpoint(ctx, body)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return TrustOutcome{}, ctxErr
+	}
 	if failure == "" {
 		return outcome, err
 	}
-	c.mu.Lock()
-	if len(c.pending)+c.inFlight < c.options.MaxPendingReplays {
-		c.pending = append(c.pending, body)
+	if retry {
+		c.mu.Lock()
+		full := len(c.pending)+c.inFlight >= c.options.MaxPendingReplays
+		if !full {
+			c.pending = append(c.pending, body)
+		}
+		c.mu.Unlock()
+		if full {
+			c.reportDegraded(ctx, "trust_replay_dropped", "replay_dropped", errors.New("trust replay queue is full"))
+		}
 	}
-	c.mu.Unlock()
 	c.reportDegraded(ctx, trustCaptureCode(failure), failure, err)
 	return trustFailOpen(), nil
 }
@@ -252,22 +276,23 @@ func trustCaptureCode(reason TrustDegradedReason) string {
 	}
 }
 
-func (c *TrustClient) sendCheckpoint(ctx context.Context, body []byte) (TrustOutcome, TrustDegradedReason, error) {
+func (c *TrustClient) sendCheckpoint(ctx context.Context, body []byte) (TrustOutcome, TrustDegradedReason, bool, error) {
 	reply, reason, err := c.trustRequest(ctx, http.MethodPost, "/v1/trust/checkpoints", body, "")
 	if err != nil {
-		return TrustOutcome{}, reason, err
+		return TrustOutcome{}, reason, oneOf(reason, "timeout", "network_error", "read_error"), err
 	}
 	if reply.status < 200 || reply.status >= 300 {
-		return TrustOutcome{}, "http_error", fmt.Errorf("checkpoint returned HTTP %d", reply.status)
+		retry := reply.status == 408 || reply.status == 429 || (reply.status >= 500 && reply.status < 600)
+		return TrustOutcome{}, "http_error", retry, fmt.Errorf("checkpoint returned HTTP %d", reply.status)
 	}
 	if !json.Valid(reply.body) {
-		return TrustOutcome{}, "invalid_json", errors.New("invalid checkpoint JSON")
+		return TrustOutcome{}, "invalid_json", false, errors.New("invalid checkpoint JSON")
 	}
 	outcome, ok := parseTrustOutcome(reply.body)
 	if !ok {
-		return TrustOutcome{}, "invalid_response", errors.New("invalid checkpoint verdict")
+		return TrustOutcome{}, "invalid_response", false, errors.New("invalid checkpoint verdict")
 	}
-	return outcome, "", nil
+	return outcome, "", false, nil
 }
 
 type trustReply struct {
@@ -296,6 +321,10 @@ func (c *TrustClient) trustRequest(ctx context.Context, method, path string, bod
 	}
 	defer resp.Body.Close()
 	reply := trustReply{status: resp.StatusCode, header: resp.Header}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Best-effort drain preserves keep-alive without changing the status result.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return reply, "", &TrustClientConfigError{Status: resp.StatusCode}
@@ -305,7 +334,7 @@ func (c *TrustClient) trustRequest(ctx context.Context, method, path string, bod
 			return reply, trustFailureReason(err, "read_error"), err
 		}
 		if len(reply.body) > maxTrustResponseBodySize {
-			return reply, "read_error", errors.New("trust response exceeds size limit")
+			return reply, "invalid_response", errors.New("trust response exceeds size limit")
 		}
 	}
 	return reply, "", nil
@@ -339,9 +368,15 @@ func (c *TrustClient) FlushPendingReplays(ctx context.Context) int {
 			retained = append(retained, batch[index:]...)
 			break
 		}
-		_, reason, err := c.sendCheckpoint(ctx, body)
+		_, reason, retry, err := c.sendCheckpoint(ctx, body)
+		if ctx.Err() != nil && err != nil {
+			retained = append(retained, batch[index:]...)
+			break
+		}
 		if err != nil {
-			retained = append(retained, body)
+			if retry {
+				retained = append(retained, body)
+			}
 			if reason == "" {
 				retained = append(retained, batch[index+1:]...)
 				c.reportDegraded(ctx, "trust_replay_failed", "configuration_error", err)

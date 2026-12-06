@@ -110,22 +110,24 @@ if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
 }
 ```
 
-The default deadline is 400 ms. A transient failure or invalid verdict yields
+The default client deadline is 400 ms. Caller cancellation and caller deadlines
+return the context error. A transient failure or invalid verdict yields
 `Degraded: true` and allows the request. Use `EffectiveTrustAction` for custom
-enforcement. Shadow recommendations always allow. Failed checkpoints are held
+enforcement. Shadow recommendations always allow. Transient checkpoint failures are held
 in memory for `FlushPendingReplays(ctx)` with the original idempotency key.
 The queue defaults to 256 entries and drops new failures once full. It holds
 the serialized checkpoint fields you supplied, including any identity evidence,
 until replay succeeds or the client is discarded. To include an owner claim
 link in the JSON guidance, pass `TrustGuidanceOptions{ClaimURL: claimURL}`.
 
-Extraction does not trust client IP headers or `r.RemoteAddr` by default. Set
-`TrustRequestOptions.IP` to a verified client address, enable
-`TrustedProxyHeaders` behind a proxy that overwrites those headers, or enable
-`TrustPeerAddress` when nothing stands in front of the server. The helper
+To supply the client IP, set `TrustRequestOptions.IP` to a verified address,
+configure `TrustedProxyHops` with the number of trusted proxies that append to
+`X-Forwarded-For`, or enable `TrustPeerAddress` for direct connections. Enable
+`TrustCloudflareHeader` when your edge verifies Cloudflare supplied it. The helper
 forwards a valid self-test marker and actor cookie on the checkpoint. CLI
 requests can carry the optional `mid` string (a salted 64-character lowercase
-hex digest). For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
+hex digest). Use `CLIMachineID(workspaceID)` to derive a workspace-specific
+identifier. For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
 get the session protocol and capability names.
 
 Use `GetGrant(ctx, accountID)` to read the account's standing grant. Pass
@@ -137,7 +139,8 @@ Use `VerifyTrustWebhook(rawBody, r.Header, secrets)` and check `result.OK`
 before calling `ParseTrustGrantRevokedWebhook(rawBody)`. Supply the exact
 received bytes. During the 24-hour rotation window, pass both active secrets and remove
 the previous one when its grace period ends. Delivery timestamps have a separate
-five-minute tolerance.
+five-minute tolerance. After verifying and parsing a revocation, call
+`InvalidateGrantByHash(event.AccountHash)` to evict it immediately.
 
 ## Beside Sentry, Datadog and OpenTelemetry
 

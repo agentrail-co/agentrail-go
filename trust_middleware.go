@@ -3,12 +3,17 @@ package agentrail
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 type trustHTTPContextKey struct{}
@@ -44,38 +49,66 @@ func DetectCLIStartedBy() string {
 	return "script"
 }
 
-// CLIMachineID returns a locally persisted random installation identifier.
-// An empty result means that the local configuration directory was unavailable.
-func CLIMachineID() string {
+// CLIMachineID derives a namespace-specific identifier from a local secret.
+// An empty result means that the namespace or local secret was unavailable.
+func CLIMachineID(namespace string) string {
+	if namespace == "" {
+		return ""
+	}
 	config, err := os.UserConfigDir()
 	if err != nil {
 		return ""
 	}
-	path := filepath.Join(config, "agentrail", "trust-machine-id")
-	if stored, err := os.ReadFile(path); err == nil && cliMachineID.Match(stored) {
-		return string(stored)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	return cliMachineIDForPath(filepath.Join(config, "agentrail", "trust-machine-secret"), namespace)
+}
+
+var cliMachineSecretMu sync.Mutex
+
+func cliMachineIDForPath(path, namespace string) string {
+	cliMachineSecretMu.Lock()
+	defer cliMachineSecretMu.Unlock()
+	secret := loadCLIMachineSecret(path)
+	if secret == nil {
 		return ""
 	}
-	var entropy [32]byte
-	rand.Read(entropy[:])
-	id := hex.EncodeToString(entropy[:])
-	temp, err := os.CreateTemp(filepath.Dir(path), ".trust-machine-id-*")
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(namespace))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func loadCLIMachineSecret(path string) []byte {
+	stored, err := os.ReadFile(path)
+	if err == nil {
+		if len(stored) == sha256.Size {
+			return stored
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) || os.MkdirAll(filepath.Dir(path), 0700) != nil {
+		return nil
+	}
+	secret := make([]byte, sha256.Size)
+	rand.Read(secret)
+	temp, err := os.CreateTemp(filepath.Dir(path), ".trust-machine-secret-*")
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer os.Remove(temp.Name())
-	_, writeErr := temp.WriteString(id)
+	_, writeErr := temp.Write(secret)
 	closeErr := temp.Close()
 	if writeErr != nil || closeErr != nil {
-		return ""
+		return nil
 	}
-	if err := os.Link(temp.Name(), path); err == nil {
-		return id
+	linkErr := os.Link(temp.Name(), path)
+	if linkErr == nil {
+		return secret
 	}
-	if stored, err := os.ReadFile(path); err == nil && cliMachineID.Match(stored) {
-		return string(stored)
+	if stored, err := os.ReadFile(path); err == nil && len(stored) == sha256.Size {
+		return stored
 	}
-	return ""
+	if (errors.Is(linkErr, syscall.ENOTSUP) || errors.Is(linkErr, syscall.ENOSYS) || errors.Is(linkErr, syscall.EPERM)) &&
+		os.Rename(temp.Name(), path) == nil {
+		return secret
+	}
+	return nil
 }

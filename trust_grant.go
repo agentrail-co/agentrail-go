@@ -53,6 +53,9 @@ func copyTrustGrant(grant TrustGrant) *TrustGrant {
 // GetGrant looks up the standing account decision. Degraded cached results may
 // be stale and should be handled according to the application's fallback policy.
 func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...TrustGrantOption) (TrustGrantOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return TrustGrantOutcome{}, err
+	}
 	if c.configErr != nil {
 		return TrustGrantOutcome{}, c.configErr
 	}
@@ -60,11 +63,12 @@ func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...Tr
 	for _, option := range opts {
 		option(&key)
 	}
-	if accountID == "" || !oneOf(key.kind, TrustAccountUser, TrustAccountOrg) {
-		return TrustGrantOutcome{}, errors.New("trust grant requires an account ID and kind")
+	if accountID == "" || !validText(accountID, 256) || len(accountID) > 256 || !oneOf(key.kind, TrustAccountUser, TrustAccountOrg) {
+		return TrustGrantOutcome{}, errors.New("trust grant requires a valid account ID of at most 256 bytes and a supported account kind")
 	}
 	c.mu.Lock()
 	cached := c.grants[key]
+	epoch := c.grantEpoch
 	c.mu.Unlock()
 	var etag string
 	if cached != nil {
@@ -78,10 +82,13 @@ func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...Tr
 		escaped = strings.ReplaceAll(accountID, ".", "%2E")
 	}
 	reply, reason, err := c.trustRequest(ctx, http.MethodGet, "/v1/trust/grants/"+escaped+"?accountKind="+url.QueryEscape(key.kind), nil, etag)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return TrustGrantOutcome{}, ctxErr
+	}
 	if err == nil {
 		switch reply.status {
 		case http.StatusNotFound:
-			c.storeTrustGrant(key, cached, nil)
+			c.storeTrustGrant(key, epoch, cached, nil)
 			return TrustGrantOutcome{}, nil
 		case http.StatusNotModified:
 			if cached != nil && etag != "" {
@@ -91,14 +98,14 @@ func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...Tr
 				if len(reply.header.Values("Cache-Control")) == 0 {
 					reply.header["Cache-Control"] = cached.cacheControl
 				}
-				c.cacheTrustGrant(key, cached, cached.grant, etag, reply.header)
+				c.cacheTrustGrant(key, epoch, cached, cached.grant, etag, reply.header)
 				return TrustGrantOutcome{Grant: copyTrustGrant(cached.grant), FromCache: true}, nil
 			}
 			reason, err = "invalid_response", errors.New("trust grant returned 304 without a cached validator")
 		case http.StatusOK:
 			grant, valid := parseTrustGrant(reply.body, key.kind)
 			if valid {
-				c.cacheTrustGrant(key, cached, grant, reply.header.Get("ETag"), reply.header)
+				c.cacheTrustGrant(key, epoch, cached, grant, reply.header.Get("ETag"), reply.header)
 				return TrustGrantOutcome{Grant: copyTrustGrant(grant)}, nil
 			}
 			reason, err = "invalid_response", errors.New("invalid trust grant")
@@ -119,7 +126,7 @@ func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...Tr
 	return TrustGrantOutcome{Degraded: true}, nil
 }
 
-func (c *TrustClient) cacheTrustGrant(key trustGrantKey, previous *trustGrantCacheEntry, grant TrustGrant, etag string, header http.Header) {
+func (c *TrustClient) cacheTrustGrant(key trustGrantKey, epoch uint64, previous *trustGrantCacheEntry, grant TrustGrant, etag string, header http.Header) {
 	policy := header.Values("Cache-Control")
 	ttl := int64(60)
 	revalidate := false
@@ -127,7 +134,7 @@ func (c *TrustClient) cacheTrustGrant(key trustGrantKey, previous *trustGrantCac
 		name, value, _ := strings.Cut(strings.TrimSpace(directive), "=")
 		switch strings.ToLower(name) {
 		case "no-store":
-			c.storeTrustGrant(key, previous, nil)
+			c.storeTrustGrant(key, epoch, previous, nil)
 			return
 		case "no-cache":
 			revalidate = true
@@ -143,13 +150,13 @@ func (c *TrustClient) cacheTrustGrant(key trustGrantKey, previous *trustGrantCac
 	if revalidate {
 		ttl = 0
 	}
-	c.storeTrustGrant(key, previous, &trustGrantCacheEntry{cacheControl: policy, grant: grant, etag: etag, expires: time.Now().Add(time.Duration(ttl) * time.Second)})
+	c.storeTrustGrant(key, epoch, previous, &trustGrantCacheEntry{cacheControl: policy, grant: grant, etag: etag, expires: time.Now().Add(time.Duration(ttl) * time.Second)})
 }
 
-func (c *TrustClient) storeTrustGrant(key trustGrantKey, previous, entry *trustGrantCacheEntry) {
+func (c *TrustClient) storeTrustGrant(key trustGrantKey, epoch uint64, previous, entry *trustGrantCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.grants[key] != previous {
+	if c.grantEpoch != epoch || c.grants[key] != previous {
 		return
 	}
 	if entry == nil {
@@ -183,4 +190,16 @@ func parseTrustGrant(raw []byte, kind TrustAccountKind) (TrustGrant, bool) {
 		}
 	}
 	return grant, true
+}
+
+// InvalidateGrantByHash evicts cached grants identified by a verified revocation webhook.
+func (c *TrustClient) InvalidateGrantByHash(accountHash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.grantEpoch++
+	for key, entry := range c.grants {
+		if entry.grant.AccountHash == accountHash {
+			delete(c.grants, key)
+		}
+	}
 }
