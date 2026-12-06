@@ -4,13 +4,16 @@ package agentrail
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,17 +22,28 @@ const (
 	maxTrustResponseBodySize = 1 << 20 // 1 MiB
 )
 
+type TrustDegradedReason = string
+
 type TrustClientOptions struct {
-	Endpoint   string
-	SecretKey  string
-	HTTPClient *http.Client
-	Timeout    time.Duration
-	OnError    func(context.Context, CaptureError)
+	TrustedProxyHeaders bool
+	MaxPendingReplays   int
+	OnDegraded          func(TrustDegradedReason, error)
+	Endpoint            string
+	SecretKey           string
+	HTTPClient          *http.Client
+	Timeout             time.Duration
+	OnError             func(context.Context, CaptureError)
 }
 
 type TrustClient struct {
-	options TrustClientOptions
-	client  http.Client
+	options   TrustClientOptions
+	client    http.Client
+	configErr error
+	mu        sync.Mutex
+	pending   [][]byte
+	replaying bool
+	inFlight  int
+	grants    map[trustGrantKey]*trustGrantCacheEntry
 }
 
 type TrustClientConfigError struct{ Status int }
@@ -38,7 +52,15 @@ func (e *TrustClientConfigError) Error() string {
 	return fmt.Sprintf("Agentrail refused the checkpoint credential (HTTP %d)", e.Status)
 }
 
-func NewTrustClient(options TrustClientOptions) (*TrustClient, error) {
+func NewTrustClient(options TrustClientOptions) *TrustClient {
+	c, err := newTrustClient(options)
+	if err != nil {
+		return &TrustClient{configErr: err}
+	}
+	return c
+}
+
+func newTrustClient(options TrustClientOptions) (*TrustClient, error) {
 	if strings.TrimSpace(options.SecretKey) == "" {
 		return nil, &ConfigurationError{Problem: "Actor Trust requires a secret key"}
 	}
@@ -55,7 +77,10 @@ func NewTrustClient(options TrustClientOptions) (*TrustClient, error) {
 	if options.Timeout < 0 {
 		return nil, &ConfigurationError{Problem: "Actor Trust timeout must be positive"}
 	}
-	c := &TrustClient{options: options}
+	if options.MaxPendingReplays <= 0 {
+		options.MaxPendingReplays = 256
+	}
+	c := &TrustClient{options: options, grants: make(map[trustGrantKey]*trustGrantCacheEntry)}
 	if options.HTTPClient != nil {
 		c.client = *options.HTTPClient
 	}
@@ -64,10 +89,16 @@ func NewTrustClient(options TrustClientOptions) (*TrustClient, error) {
 	return c, nil
 }
 
-func (c *TrustClient) degrade(ctx context.Context, code string) (TrustOutcome, error) {
+func (c *TrustClient) reportDegraded(ctx context.Context, code string, reason TrustDegradedReason, err error) {
+	if c.options.OnDegraded != nil {
+		c.options.OnDegraded(reason, err)
+	}
 	if c.options.OnError != nil {
 		Options{OnError: c.options.OnError}.report(suppress(ctx), code, "trust", 1)
 	}
+}
+
+func trustFailOpen() TrustOutcome {
 	return TrustOutcome{
 		Degraded:              true,
 		Mode:                  "active",
@@ -82,7 +113,7 @@ func (c *TrustClient) degrade(ctx context.Context, code string) (TrustOutcome, e
 		Reasons:               []TrustReason{},
 		ShadowRuleMatches:     []TrustRule{},
 		EngineVersion:         "degraded",
-	}, nil
+	}
 }
 
 func oneOf(value string, allowed ...string) bool {
@@ -125,10 +156,13 @@ func parseTrustOutcome(raw []byte) (TrustOutcome, bool) {
 	if _, ok := clusterFields["primaryClusterId"]; !ok {
 		return TrustOutcome{}, false
 	}
-	if _, ok := clusterFields["linkedAccounts24h"]; !ok {
+	if value := clusterFields["linkedAccounts24h"]; value == nil || bytes.Equal(value, []byte("null")) {
 		return TrustOutcome{}, false
 	}
 
+	if bytes.Equal(fields["enforced"], []byte("null")) || bytes.Equal(fields["pAgent"], []byte("null")) {
+		return TrustOutcome{}, false
+	}
 	var outcome TrustOutcome
 	if err := json.Unmarshal(raw, &outcome); err != nil {
 		return TrustOutcome{}, false
@@ -174,41 +208,154 @@ func parseTrustOutcome(raw []byte) (TrustOutcome, bool) {
 	return outcome, true
 }
 
+// EvaluateCheckpoint evaluates a checkpoint. It is equivalent to Checkpoint.
 func (c *TrustClient) EvaluateCheckpoint(ctx context.Context, input TrustCheckpointInput) (TrustOutcome, error) {
+	return c.Checkpoint(ctx, input)
+}
+
+// Checkpoint evaluates a checkpoint and queues transient failures in memory.
+func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput) (TrustCheckpointOutcome, error) {
+	if c.configErr != nil {
+		return TrustOutcome{}, c.configErr
+	}
+	if input.IdempotencyKey == "" {
+		input.IdempotencyKey = rand.Text()
+	}
+	input = c.resolveTrustRequest(ctx, input)
 	body, err := json.Marshal(input)
 	if err != nil {
 		return TrustOutcome{}, err
 	}
+	outcome, failure, err := c.sendCheckpoint(ctx, body)
+	if failure == "" {
+		return outcome, err
+	}
+	c.mu.Lock()
+	if len(c.pending)+c.inFlight < c.options.MaxPendingReplays {
+		c.pending = append(c.pending, body)
+	}
+	c.mu.Unlock()
+	c.reportDegraded(ctx, trustCaptureCode(failure), failure, err)
+	return trustFailOpen(), nil
+}
+
+func trustCaptureCode(reason TrustDegradedReason) string {
+	switch reason {
+	case "http_error":
+		return "trust_http_error"
+	case "invalid_json", "invalid_response":
+		return "trust_invalid_response"
+	case "read_error":
+		return "trust_read_failed"
+	default:
+		return "trust_request_failed"
+	}
+}
+
+func (c *TrustClient) sendCheckpoint(ctx context.Context, body []byte) (TrustOutcome, TrustDegradedReason, error) {
+	reply, reason, err := c.trustRequest(ctx, http.MethodPost, "/v1/trust/checkpoints", body, "")
+	if err != nil {
+		return TrustOutcome{}, reason, err
+	}
+	if reply.status < 200 || reply.status >= 300 {
+		return TrustOutcome{}, "http_error", fmt.Errorf("checkpoint returned HTTP %d", reply.status)
+	}
+	if !json.Valid(reply.body) {
+		return TrustOutcome{}, "invalid_json", errors.New("invalid checkpoint JSON")
+	}
+	outcome, ok := parseTrustOutcome(reply.body)
+	if !ok {
+		return TrustOutcome{}, "invalid_response", errors.New("invalid checkpoint verdict")
+	}
+	return outcome, "", nil
+}
+
+type trustReply struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (c *TrustClient) trustRequest(ctx context.Context, method, path string, body []byte, etag string) (trustReply, TrustDegradedReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.options.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.options.Endpoint, "/")+"/v1/trust/checkpoints", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.options.Endpoint, "/")+path, bytes.NewReader(body))
 	if err != nil {
-		return TrustOutcome{}, err
+		return trustReply{}, "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.options.SecretKey)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return c.degrade(ctx, "trust_request_failed")
+		return trustReply{}, trustFailureReason(err, "network_error"), err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxTrustResponseBodySize))
-		_ = resp.Body.Close()
-	}()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return TrustOutcome{}, &TrustClientConfigError{Status: resp.StatusCode}
-	case http.StatusOK:
-	default:
-		return c.degrade(ctx, "trust_http_error")
+	defer resp.Body.Close()
+	reply := trustReply{status: resp.StatusCode, header: resp.Header}
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return reply, "", &TrustClientConfigError{Status: resp.StatusCode}
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		reply.body, err = io.ReadAll(io.LimitReader(resp.Body, maxTrustResponseBodySize+1))
+		if err != nil {
+			return reply, trustFailureReason(err, "read_error"), err
+		}
+		if len(reply.body) > maxTrustResponseBodySize {
+			return reply, "read_error", errors.New("trust response exceeds size limit")
+		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTrustResponseBodySize+1))
-	if err != nil || len(raw) > maxTrustResponseBodySize {
-		return c.degrade(ctx, "trust_read_failed")
+	return reply, "", nil
+}
+
+func trustFailureReason(err error, fallback TrustDegradedReason) TrustDegradedReason {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return "timeout"
 	}
-	outcome, ok := parseTrustOutcome(raw)
-	if !ok {
-		return c.degrade(ctx, "trust_invalid_response")
+	return fallback
+}
+
+// FlushPendingReplays attempts the queued checkpoints once and returns the
+// number acknowledged. A concurrent flush returns zero while this one runs.
+func (c *TrustClient) FlushPendingReplays(ctx context.Context) int {
+	c.mu.Lock()
+	if c.replaying {
+		c.mu.Unlock()
+		return 0
 	}
-	return outcome, nil
+	batch := c.pending
+	c.pending = nil
+	c.inFlight = len(batch)
+	c.replaying = true
+	c.mu.Unlock()
+	var retained [][]byte
+	sent := 0
+	for index, body := range batch {
+		if ctx.Err() != nil {
+			retained = append(retained, batch[index:]...)
+			break
+		}
+		_, reason, err := c.sendCheckpoint(ctx, body)
+		if err != nil {
+			retained = append(retained, body)
+			if reason == "" {
+				retained = append(retained, batch[index+1:]...)
+				c.reportDegraded(ctx, "trust_replay_failed", "configuration_error", err)
+				break
+			}
+			c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
+			continue
+		}
+		sent++
+	}
+	c.mu.Lock()
+	c.pending = append(retained, c.pending...)
+	c.inFlight = 0
+	c.replaying = false
+	c.mu.Unlock()
+	return sent
 }

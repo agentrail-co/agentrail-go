@@ -94,13 +94,14 @@ Create a server-side client with your workspace API secret. Pass the incoming
 request context so a cancelled signup also cancels its checkpoint.
 
 ```go
-trust, err := agentrail.NewTrustClient(agentrail.TrustClientOptions{
+trust := agentrail.NewTrustClient(agentrail.TrustClientOptions{
     SecretKey: os.Getenv("AGENTRAIL_SECRET_KEY"),
 })
-if err != nil { return err }
-input := agentrail.ExtractTrustRequest(r)
-input.Surface, input.Checkpoint = "api", "signup"
-outcome, err := trust.EvaluateCheckpoint(r.Context(), input)
+outcome, err := trust.Checkpoint(r.Context(), agentrail.TrustCheckpointInput{
+    Surface: agentrail.TrustSurfaceAPI,
+    Checkpoint: agentrail.TrustCheckpointSignup,
+    IncomingRequest: r,
+})
 if err != nil { return err } // includes *TrustClientConfigError on HTTP 401/403
 if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
     w.Header().Set("Content-Type", "application/json")
@@ -111,7 +112,11 @@ if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
 
 The default deadline is 400 ms. A transient failure or invalid verdict yields
 `Degraded: true` and allows the request. Use `EffectiveTrustAction` for custom
-enforcement. Shadow recommendations always allow. To include an owner claim
+enforcement. Shadow recommendations always allow. Failed checkpoints are held
+in memory for `FlushPendingReplays(ctx)` with the original idempotency key.
+The queue defaults to 256 entries and drops new failures once full. It holds
+the serialized checkpoint fields you supplied, including any identity evidence,
+until replay succeeds or the client is discarded. To include an owner claim
 link in the JSON guidance, pass `TrustGuidanceOptions{ClaimURL: claimURL}`.
 
 Extraction does not trust client IP headers or `r.RemoteAddr` by default. Set
@@ -123,9 +128,14 @@ requests can carry the optional `mid` string (a salted 64-character lowercase
 hex digest). For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
 get the session protocol and capability names.
 
-Use `VerifyTrustWebhook(rawBody, signatureHeader, secrets)` before decoding a
-webhook. Supply the exact received bytes and the `X-Agentrail-Trust-Signature`
-header. During the 24-hour rotation window, pass both active secrets and remove
+Use `GetGrant(ctx, accountID)` to read the account's standing grant. Pass
+`WithTrustAccountKind(TrustAccountOrg)` for organizations. Check `Degraded`
+before relying on a cached result. A successful lookup with a nil grant means
+the account has no grant.
+
+Use `VerifyTrustWebhook(rawBody, r.Header, secrets)` and check `result.OK`
+before calling `ParseTrustGrantRevokedWebhook(rawBody)`. Supply the exact
+received bytes. During the 24-hour rotation window, pass both active secrets and remove
 the previous one when its grace period ends. Delivery timestamps have a separate
 five-minute tolerance.
 

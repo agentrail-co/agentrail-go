@@ -2,9 +2,11 @@
 package agentrail
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -63,6 +65,17 @@ func ExtractTrustRequest(r *http.Request, options ...TrustRequestOptions) TrustC
 		opt = options[0]
 	}
 	facts := CLITrustRequestFacts(r.Header.Values(cliHeaderName))
+	if startedBy := r.Header.Get("X-Agentrail-CLI-Started-By"); oneOf(startedBy, "agent", "ci", "terminal", "script") {
+		facts.CLIStartedBy = startedBy
+	}
+	if id := trustText(r.Header.Get("X-Agentrail-CLI-Machine-Id"), 128); id != "" {
+		facts.CLIMachineID = id
+	}
+	facts.Signature = trustText(strings.Join(r.Header.Values("Signature"), ", "), 4096)
+	facts.SignatureInput = trustText(strings.Join(r.Header.Values("Signature-Input"), ", "), 2048)
+	facts.SignatureAgent = trustText(r.Header.Get("Signature-Agent"), 512)
+	facts.Authority = trustText(r.Host, 255)
+	facts.EdgeAttestation = trustText(r.Header.Get("X-Agentrail-Edge-Attestation"), 4096)
 	facts.IP = trustIP(r, opt)
 	facts.UserAgent = trustText(r.UserAgent(), 1024)
 	facts.MCPProtocolVersion = trustText(r.Header.Get("MCP-Protocol-Version"), 64)
@@ -75,21 +88,92 @@ func ExtractTrustRequest(r *http.Request, options ...TrustRequestOptions) TrustC
 	if len(facts.HeaderNames) > 100 {
 		facts.HeaderNames = facts.HeaderNames[:100]
 	}
-	if len(facts.HeaderNames) > 0 || facts.IP != "" || facts.UserAgent != "" || facts.MCPProtocolVersion != "" || facts.CLIStartedBy != "" || facts.CLIMachineID != "" {
+	if len(facts.HeaderNames) > 0 || facts.IP != "" || facts.UserAgent != "" || facts.MCPProtocolVersion != "" || facts.CLIStartedBy != "" || facts.CLIMachineID != "" || facts.Authority != "" || facts.Signature != "" || facts.SignatureInput != "" || facts.SignatureAgent != "" || facts.EdgeAttestation != "" {
 		input.Request = &facts
 	}
 	if cookie, err := r.Cookie("agentrail_at"); err == nil {
 		input.ActorToken = trustText(cookie.Value, 4096)
 	}
-	input.SelfTestToken = trustText(r.Header.Get("x-agentrail-self-test"), 128)
+	input.SelfTestToken = trustSelfTest(r.Header.Get("x-agentrail-self-test"))
 	if input.SelfTestToken == "" && r.URL != nil {
 		q := r.URL.Query()
 		for _, key := range []string{"agentrail_self_test", "agentrail_test"} {
-			if token := trustText(q.Get(key), 128); token != "" {
+			if token := trustSelfTest(q.Get(key)); token != "" {
 				input.SelfTestToken = token
 				break
 			}
 		}
+	}
+	return input
+}
+
+var trustSelfTestPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
+
+func trustSelfTest(value string) string {
+	value = strings.TrimSpace(value)
+	if trustSelfTestPattern.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+func (c *TrustClient) resolveTrustRequest(ctx context.Context, input TrustCheckpointInput) TrustCheckpointInput {
+	incoming := input.IncomingRequest
+	if incoming == nil {
+		incoming, _ = ctx.Value(trustHTTPContextKey{}).(*http.Request)
+	}
+	if incoming == nil {
+		return input
+	}
+	trusted := c.options.TrustedProxyHeaders
+	if input.TrustedProxyHeaders != nil {
+		trusted = *input.TrustedProxyHeaders
+	}
+	extracted := ExtractTrustRequest(incoming, TrustRequestOptions{TrustedProxyHeaders: trusted})
+	if input.ActorToken == "" {
+		input.ActorToken = extracted.ActorToken
+	}
+	if input.SelfTestToken == "" {
+		input.SelfTestToken = extracted.SelfTestToken
+	}
+	if input.Request == nil {
+		input.Request = extracted.Request
+	} else if extracted.Request != nil {
+		facts := *input.Request
+		if facts.IP == "" {
+			facts.IP = extracted.Request.IP
+		}
+		if facts.UserAgent == "" {
+			facts.UserAgent = extracted.Request.UserAgent
+		}
+		if facts.HeaderNames == nil {
+			facts.HeaderNames = extracted.Request.HeaderNames
+		}
+		if facts.CLIStartedBy == "" {
+			facts.CLIStartedBy = extracted.Request.CLIStartedBy
+		}
+		if facts.CLIMachineID == "" {
+			facts.CLIMachineID = extracted.Request.CLIMachineID
+		}
+		if facts.MCPProtocolVersion == "" {
+			facts.MCPProtocolVersion = extracted.Request.MCPProtocolVersion
+		}
+		if facts.Signature == "" {
+			facts.Signature = extracted.Request.Signature
+		}
+		if facts.SignatureInput == "" {
+			facts.SignatureInput = extracted.Request.SignatureInput
+		}
+		if facts.SignatureAgent == "" {
+			facts.SignatureAgent = extracted.Request.SignatureAgent
+		}
+		if facts.Authority == "" {
+			facts.Authority = extracted.Request.Authority
+		}
+		if facts.EdgeAttestation == "" {
+			facts.EdgeAttestation = extracted.Request.EdgeAttestation
+		}
+		input.Request = &facts
 	}
 	return input
 }

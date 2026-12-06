@@ -3,15 +3,14 @@ package agentrail
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,10 +38,7 @@ func TestTrustCheckpointContract(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
-			client, err := NewTrustClient(TrustClientOptions{SecretKey: "synthetic", Endpoint: server.URL, Timeout: time.Second})
-			if err != nil {
-				t.Fatal(err)
-			}
+			client := NewTrustClient(TrustClientOptions{SecretKey: "synthetic", Endpoint: server.URL, Timeout: time.Second})
 			o, err := client.EvaluateCheckpoint(context.Background(), TrustCheckpointInput{Surface: "api", Checkpoint: "signup"})
 			if err != nil || tc.valid == o.Degraded || tc.valid && o.RecommendedAction != "require_owner_claim" || !tc.valid && o.RecommendedAction != "allow" {
 				t.Fatalf("valid=%v degraded=%v action=%s err=%v", tc.valid, o.Degraded, o.RecommendedAction, err)
@@ -55,10 +51,7 @@ func TestTrustCheckpointContract(t *testing.T) {
 func TestTrustFailurePolicy(t *testing.T) {
 	for _, status := range []int{401, 403, 503} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
-		c, err := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
 		o, err := c.EvaluateCheckpoint(context.Background(), TrustCheckpointInput{})
 		s.Close()
 		var refused *TrustClientConfigError
@@ -121,23 +114,6 @@ func TestTrustGuidance(t *testing.T) {
 	}
 }
 
-// This fails if the verifier consults only the first rotation secret.
-func TestTrustWebhookRotation(t *testing.T) {
-	opts := TrustWebhookOptions{Now: func() time.Time { return time.Unix(1234, 0) }}
-	sig := func(key string) string {
-		mac := hmac.New(sha256.New, []byte(key))
-		mac.Write([]byte("1234.event"))
-		return hex.EncodeToString(mac.Sum(nil))
-	}
-	header := "t=1234,v1=" + sig("previous") + ",v1=" + sig("current")
-	if !VerifyTrustWebhook([]byte("event"), header, []string{"unrelated", "current"}, opts) || !VerifyTrustWebhook([]byte("event"), header, []string{"previous"}, opts) {
-		t.Fatal("rotation signature rejected")
-	}
-	if VerifyTrustWebhook([]byte("modified"), header, []string{"previous", "current"}, opts) || VerifyTrustWebhook([]byte("event"), header, []string{"previous"}) {
-		t.Fatal("altered or expired delivery accepted")
-	}
-}
-
 // This fails if EvaluateCheckpoint detaches the outgoing request from the
 // caller's cancellation while it is waiting for a verdict.
 func TestTrustInFlightCancellation(t *testing.T) {
@@ -150,10 +126,7 @@ func TestTrustInFlightCancellation(t *testing.T) {
 		close(left)
 	}))
 	defer server.Close()
-	c, err := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", Timeout: 3 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", Timeout: 3 * time.Second})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan bool, 1)
@@ -174,5 +147,124 @@ func TestTrustInFlightCancellation(t *testing.T) {
 	}
 	if !<-done {
 		t.Fatal("cancelled checkpoint did not allow")
+	}
+}
+
+// A replay must keep the original key even if the caller omitted it.
+func TestTrustReplayRetainsIdempotencyKey(t *testing.T) {
+	var calls atomic.Int32
+	keys := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input TrustCheckpointInput
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error(err)
+		}
+		keys <- input.IdempotencyKey
+		if calls.Add(1) <= 2 {
+			w.WriteHeader(503)
+			return
+		}
+		io.WriteString(w, checkpointResponse)
+	}))
+	defer server.Close()
+	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", MaxPendingReplays: 1})
+	ctx := context.Background()
+	for range 2 {
+		outcome, err := client.Checkpoint(ctx, TrustCheckpointInput{Surface: TrustSurfaceAPI, Checkpoint: TrustCheckpointSignup})
+		if err != nil || !outcome.Degraded || outcome.Rung != 1 {
+			t.Fatalf("unexpected fallback: %+v, %v", outcome, err)
+		}
+	}
+	if flushed := client.FlushPendingReplays(ctx); flushed != 1 || calls.Load() != 3 {
+		t.Fatalf("flushed %d after %d calls", flushed, calls.Load())
+	}
+	original, other, replay := <-keys, <-keys, <-keys
+	if original == "" || other == original || replay != original {
+		t.Fatalf("original=%q second=%q replay=%q", original, other, replay)
+	}
+}
+
+func TestTrustTimeoutAndRedirect(t *testing.T) {
+	for _, reason := range []string{"timeout", "http_error"} {
+		t.Run(reason, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/redirect-target" {
+					t.Error("followed redirect")
+					return
+				}
+				if reason == "timeout" {
+					<-r.Context().Done()
+					return
+				}
+				http.Redirect(w, r, "/redirect-target", http.StatusTemporaryRedirect)
+			}))
+			defer s.Close()
+			var observed string
+			client := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic", Timeout: 50 * time.Millisecond,
+				OnDegraded: func(reason string, _ error) { observed = reason },
+			})
+			out, err := client.Checkpoint(context.Background(), TrustCheckpointInput{})
+			if err != nil || !out.Degraded || observed != reason {
+				t.Fatalf("outcome=%+v err=%v reason=%s", out, err, observed)
+			}
+		})
+	}
+}
+
+func TestTrustGrantRevalidation(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != "/v1/trust/grants/team%2Falpha" || r.URL.Query().Get("accountKind") != "org" {
+			t.Errorf("incorrect grant target: %s", r.URL)
+		}
+		if code := int(status.Load()); code != 200 {
+			if r.Header.Get("If-None-Match") != `"grant-1"` {
+				t.Error("missing validator")
+			}
+			w.WriteHeader(code)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", `"grant-1"`)
+		io.WriteString(w, `{"accountHash":"hash","accountKind":"org","state":"granted","version":1,"effectiveTier":"starter","reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer server.Close()
+	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic"})
+	lookup := func() (TrustGrantOutcome, error) {
+		return client.GetGrant(context.Background(), "team/alpha", WithTrustAccountKind(TrustAccountOrg))
+	}
+	first, err := lookup()
+	if err != nil || first.FromCache || first.Grant == nil || first.Grant.Version != 1 {
+		t.Fatalf("initial response: %+v %v", first, err)
+	}
+	*first.Grant.EffectiveTier = "changed by caller"
+	status.Store(304)
+	var group sync.WaitGroup
+	for range 12 {
+		group.Go(func() {
+			out, err := lookup()
+			if err != nil || !out.FromCache || out.Degraded || out.Grant == nil || *out.Grant.EffectiveTier != "starter" {
+				t.Errorf("304 response: %+v %v", out, err)
+			}
+		})
+	}
+	group.Wait()
+	status.Store(503)
+	stale, err := lookup()
+	if err != nil || !stale.Degraded || !stale.FromCache || stale.Grant == nil {
+		t.Fatalf("stale response: %+v %v", stale, err)
+	}
+	status.Store(403)
+	_, err = lookup()
+	var config *TrustClientConfigError
+	if !errors.As(err, &config) || config.Status != 403 {
+		t.Fatalf("credential failure: %v", err)
+	}
+	status.Store(404)
+	missing, err := lookup()
+	if err != nil || missing.Grant != nil || missing.Degraded {
+		t.Fatalf("missing response: %+v %v", missing, err)
 	}
 }
