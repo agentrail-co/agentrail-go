@@ -177,7 +177,7 @@ func parseTrustGrant(raw []byte, kind TrustAccountKind) (TrustGrant, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(raw, &grant) != nil ||
 		grant.AccountKind != kind || grant.AccountHash == "" || grant.Version <= 0 ||
-		!validTrustGrantState(grant.State) || grant.CreatedAt.IsZero() || grant.UpdatedAt.IsZero() ||
+		!validTrustGrantState(grant.State) || grant.CreatedAt.IsZero() ||
 		grant.EvidenceClusterIDs == nil || fields["effectiveTier"] == nil || fields["reason"] == nil ||
 		fields["lastCheckpointId"] == nil || (grant.EffectiveTier != nil && *grant.EffectiveTier == "") ||
 		(grant.Reason != nil && *grant.Reason == "") ||

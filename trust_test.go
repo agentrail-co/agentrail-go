@@ -231,7 +231,7 @@ func TestTrustGrantRevalidation(t *testing.T) {
 		}
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("ETag", `"grant-1"`)
-		io.WriteString(w, `{"accountHash":"hash","accountKind":"org","state":"granted","version":1,"effectiveTier":"starter","reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`)
+		io.WriteString(w, `{"accountHash":"hash","accountKind":"org","state":"granted","version":1,"effectiveTier":"starter","reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer server.Close()
 	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic"})
@@ -306,7 +306,7 @@ func TestTrustGrantInvalidationAndCancellation(t *testing.T) {
 	var calls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		io.WriteString(w, `{"accountHash":"hash","accountKind":"user","state":"granted","version":1,"effectiveTier":null,"reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`)
+		io.WriteString(w, `{"accountHash":"hash","accountKind":"user","state":"granted","version":1,"effectiveTier":null,"reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer s.Close()
 	c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})

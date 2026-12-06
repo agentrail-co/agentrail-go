@@ -204,7 +204,6 @@ type TrustGrant struct {
 	EvidenceClusterIDs []string         `json:"evidenceClusterIds"`
 	LastCheckpointID   *string          `json:"lastCheckpointId"`
 	CreatedAt          time.Time        `json:"createdAt"`
-	UpdatedAt          time.Time        `json:"updatedAt"`
 }
 
 type TrustGrantOutcome struct {
