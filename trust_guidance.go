@@ -2,7 +2,7 @@
 package agentrail
 
 // EffectiveTrustAction is the action the server should apply at this checkpoint.
-func EffectiveTrustAction(outcome TrustOutcome) string {
+func EffectiveTrustAction(outcome TrustOutcome) TrustRecommendedAction {
 	if !outcome.Enforced || outcome.Degraded {
 		return "allow"
 	}
@@ -51,8 +51,16 @@ func FormatAgentTrustResponse(outcome TrustOutcome, options ...TrustGuidanceOpti
 	default:
 		return nil
 	}
-	if opts.ClaimURL != "" && (body.Action == "allow_with_owner_invite" || body.Action == "require_owner_claim") {
-		body.Message += " Share the claim URL with the account owner."
+	if opts.ClaimURL != "" {
+		switch body.Action {
+		case TrustActionAllowWithOwnerInvite:
+			body.Message += " Share the claim URL with the account owner."
+		case TrustActionRequireOwnerClaim:
+			body.Message += " Open the claim URL to verify."
+		}
 	}
 	return &TrustGuidance{Status: status, Body: body}
 }
+
+type AgentTrustResponseOptions = TrustGuidanceOptions
+type AgentTrustGuidanceResponse = TrustGuidance
