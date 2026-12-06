@@ -34,7 +34,7 @@ func TestTrustMiddlewareObservationsAcrossSurfaces(t *testing.T) {
 		io.WriteString(w, checkpointResponse)
 	}))
 	defer server.Close()
-	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", TrustedProxyHops: 1})
+	client := mustTrustClient(t, TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", TrustedProxyHops: 1})
 	for _, surface := range []TrustSurface{TrustSurfaceBrowser, TrustSurfaceEdge, TrustSurfaceAPI, TrustSurfaceMCP, TrustSurfaceCLI, TrustSurfaceConnector} {
 		request := httptest.NewRequest("POST", "https://example.com/signup?agentrail_test=query", nil)
 		request.AddCookie(&http.Cookie{Name: "agentrail_at", Value: "actor"})

@@ -21,8 +21,21 @@ type TrustWebhookOptions struct {
 
 // VerifyTrustWebhook authenticates the original request body. Pass current and
 // previous secrets during rotation. Timestamp tolerance defaults to five minutes.
-func VerifyTrustWebhook(payload []byte, headers http.Header, secrets []string, options ...TrustWebhookOption) TrustWebhookVerificationResult {
-	signatureHeader := strings.Join(headers.Values("X-Agentrail-Trust-Signature"), ",")
+func VerifyTrustWebhook(payload []byte, signatureHeader string, secrets []string, options ...TrustWebhookOptions) bool {
+	return verifyTrustWebhook(payload, signatureHeader, secrets, options).OK
+}
+
+// VerifyTrustWebhookHeaders authenticates the original request body using the
+// Agentrail signature headers and returns verification and delivery details.
+func VerifyTrustWebhookHeaders(payload []byte, headers http.Header, secrets []string, options ...TrustWebhookOptions) TrustWebhookVerificationResult {
+	result := verifyTrustWebhook(payload, strings.Join(headers.Values("X-Agentrail-Trust-Signature"), ","), secrets, options)
+	if result.OK {
+		result.DeliveryID = headers.Get("X-Agentrail-Trust-Delivery-Id")
+	}
+	return result
+}
+
+func verifyTrustWebhook(payload []byte, signatureHeader string, secrets []string, options []TrustWebhookOptions) TrustWebhookVerificationResult {
 	if signatureHeader == "" {
 		return TrustWebhookVerificationResult{Reason: "missing_header"}
 	}
@@ -31,7 +44,7 @@ func VerifyTrustWebhook(payload []byte, headers http.Header, secrets []string, o
 		if options[0].Now != nil {
 			now = options[0].Now
 		}
-		if options[0].Tolerance > 0 {
+		if options[0].Tolerance != 0 {
 			tolerance = options[0].Tolerance
 		}
 	}
@@ -72,7 +85,7 @@ func VerifyTrustWebhook(payload []byte, headers http.Header, secrets []string, o
 			continue
 		}
 		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write([]byte(strconv.FormatUint(ts, 10) + "."))
+		mac.Write([]byte(timestamp + "."))
 		mac.Write(payload)
 		sum := mac.Sum(nil)
 		for _, sig := range signatures {
@@ -82,7 +95,7 @@ func VerifyTrustWebhook(payload []byte, headers http.Header, secrets []string, o
 	if !matched {
 		return TrustWebhookVerificationResult{Reason: "invalid_signature"}
 	}
-	return TrustWebhookVerificationResult{OK: true, Timestamp: int64(ts), DeliveryID: headers.Get("X-Agentrail-Trust-Delivery-Id")}
+	return TrustWebhookVerificationResult{OK: true, Timestamp: int64(ts)}
 }
 
 type TrustWebhookOption = TrustWebhookOptions

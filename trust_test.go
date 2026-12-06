@@ -17,6 +17,15 @@ import (
 
 const checkpointResponse = `{"checkpointId":"signup-example","mode":"active","enforced":true,"actorClass":"delegated_agent","accountability":"claimed_owner","behavioralDisposition":"welcome_delegated_agent","rung":2,"riskLevel":"medium","confidence":"high","recommendedAction":"require_owner_claim","signals":[],"reasons":[],"matchedRule":null,"shadowRuleMatches":[],"cluster":{"primaryClusterId":null,"linkedAccounts24h":0},"engineVersion":"example"}`
 
+func mustTrustClient(t *testing.T, options TrustClientOptions) *TrustClient {
+	t.Helper()
+	client, err := NewTrustClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
 // This fails if nested cluster data becomes optional when parsing a verdict.
 func TestTrustCheckpointContract(t *testing.T) {
 	for _, tc := range []struct {
@@ -38,7 +47,7 @@ func TestTrustCheckpointContract(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
-			client := NewTrustClient(TrustClientOptions{SecretKey: "synthetic", Endpoint: server.URL, Timeout: time.Second})
+			client := mustTrustClient(t, TrustClientOptions{SecretKey: "synthetic", Endpoint: server.URL, Timeout: time.Second})
 			o, err := client.EvaluateCheckpoint(context.Background(), TrustCheckpointInput{Surface: "api", Checkpoint: "signup"})
 			if err != nil || tc.valid == o.Degraded || tc.valid && o.RecommendedAction != "require_owner_claim" || !tc.valid && o.RecommendedAction != "allow" {
 				t.Fatalf("valid=%v degraded=%v action=%s err=%v", tc.valid, o.Degraded, o.RecommendedAction, err)
@@ -51,7 +60,7 @@ func TestTrustCheckpointContract(t *testing.T) {
 func TestTrustFailurePolicy(t *testing.T) {
 	for _, status := range []int{401, 403, 503} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
-		c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
+		c := mustTrustClient(t, TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
 		o, err := c.EvaluateCheckpoint(context.Background(), TrustCheckpointInput{})
 		s.Close()
 		var refused *TrustClientConfigError
@@ -63,7 +72,7 @@ func TestTrustFailurePolicy(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		o, err = c.EvaluateCheckpoint(ctx, TrustCheckpointInput{})
+		o, err = c.Checkpoint(ctx, TrustCheckpointInput{})
 		if !errors.Is(err, context.Canceled) || o.Degraded {
 			t.Fatal("caller cancellation was not returned")
 		}
@@ -126,13 +135,13 @@ func TestTrustInFlightCancellation(t *testing.T) {
 		close(left)
 	}))
 	defer server.Close()
-	c := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", Timeout: 3 * time.Second})
+	c := mustTrustClient(t, TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", Timeout: 3 * time.Second})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
 		o, err := c.EvaluateCheckpoint(ctx, TrustCheckpointInput{})
-		done <- errors.Is(err, context.Canceled) && !o.Degraded
+		done <- err == nil && o.Degraded && o.RecommendedAction == "allow"
 	}()
 	select {
 	case <-entered:
@@ -146,7 +155,7 @@ func TestTrustInFlightCancellation(t *testing.T) {
 		t.Fatal("checkpoint ignored caller cancellation")
 	}
 	if !<-done {
-		t.Fatal("cancelled checkpoint did not return cancellation")
+		t.Fatal("cancelled EvaluateCheckpoint did not return a degraded allow")
 	}
 	if len(c.pending) != 0 {
 		t.Fatal("cancelled checkpoint was queued")
@@ -170,7 +179,7 @@ func TestTrustReplayRetainsIdempotencyKey(t *testing.T) {
 		io.WriteString(w, checkpointResponse)
 	}))
 	defer server.Close()
-	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", MaxPendingReplays: 1})
+	client := mustTrustClient(t, TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic", MaxPendingReplays: 1})
 	ctx := context.Background()
 	for range 2 {
 		outcome, err := client.Checkpoint(ctx, TrustCheckpointInput{Surface: TrustSurfaceAPI, Checkpoint: TrustCheckpointSignup})
@@ -178,8 +187,8 @@ func TestTrustReplayRetainsIdempotencyKey(t *testing.T) {
 			t.Fatalf("unexpected fallback: %+v, %v", outcome, err)
 		}
 	}
-	if flushed := client.FlushPendingReplays(ctx); flushed != 1 || calls.Load() != 3 {
-		t.Fatalf("flushed %d after %d calls", flushed, calls.Load())
+	if flushed, err := client.FlushPendingReplays(ctx); err != nil || flushed != 1 || calls.Load() != 3 {
+		t.Fatalf("flushed %d after %d calls: %v", flushed, calls.Load(), err)
 	}
 	original, other, replay := <-keys, <-keys, <-keys
 	if original == "" || other == original || replay != original {
@@ -204,7 +213,7 @@ func TestTrustTimeoutAndRedirect(t *testing.T) {
 			}))
 			defer s.Close()
 			var observed string
-			client := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic", Timeout: 50 * time.Millisecond,
+			client := mustTrustClient(t, TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic", Timeout: 50 * time.Millisecond,
 				OnDegraded: func(reason string, _ error) { observed = reason },
 			})
 			out, err := client.Checkpoint(context.Background(), TrustCheckpointInput{})
@@ -234,7 +243,7 @@ func TestTrustGrantRevalidation(t *testing.T) {
 		io.WriteString(w, `{"accountHash":"hash","accountKind":"org","state":"granted","version":1,"effectiveTier":"starter","reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer server.Close()
-	client := NewTrustClient(TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic"})
+	client := mustTrustClient(t, TrustClientOptions{Endpoint: server.URL, SecretKey: "synthetic"})
 	lookup := func() (TrustGrantOutcome, error) {
 		return client.GetGrant(context.Background(), "team/alpha", WithTrustAccountKind(TrustAccountOrg))
 	}
@@ -284,19 +293,21 @@ func TestTrustReplayDropsPermanentFailures(t *testing.T) {
 				io.WriteString(w, "malformed verdict")
 			}))
 			defer s.Close()
-			c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
+			c := mustTrustClient(t, TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic", MaxPendingReplays: 1})
 			ctx := context.Background()
 			input := TrustCheckpointInput{Surface: TrustSurfaceAPI, Checkpoint: TrustCheckpointSignup}
 			if out, err := c.Checkpoint(ctx, input); err != nil || !out.Degraded {
 				t.Fatalf("expected transient fallback: %+v %v", out, err)
 			}
 			code.Store(int32(status))
-			c.FlushPendingReplays(ctx)
+			if flushed, err := c.FlushPendingReplays(ctx); err != nil || flushed != 0 {
+				t.Fatalf("permanent replay failure: sent=%d err=%v", flushed, err)
+			}
 			if out, err := c.Checkpoint(ctx, input); err != nil || !out.Degraded {
 				t.Fatalf("expected permanent fallback: %+v %v", out, err)
 			}
-			if flushed := c.FlushPendingReplays(ctx); flushed != 0 || calls.Load() != 3 {
-				t.Fatalf("permanent failure was replayed: sent=%d calls=%d", flushed, calls.Load())
+			if flushed, err := c.FlushPendingReplays(ctx); err != nil || flushed != 0 || calls.Load() != 3 {
+				t.Fatalf("permanent failure was replayed: sent=%d calls=%d err=%v", flushed, calls.Load(), err)
 			}
 		})
 	}
@@ -309,7 +320,7 @@ func TestTrustGrantInvalidationAndCancellation(t *testing.T) {
 		io.WriteString(w, `{"accountHash":"hash","accountKind":"user","state":"granted","version":1,"effectiveTier":null,"reason":null,"evidenceClusterIds":[],"lastCheckpointId":null,"createdAt":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer s.Close()
-	c := NewTrustClient(TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
+	c := mustTrustClient(t, TrustClientOptions{Endpoint: s.URL, SecretKey: "synthetic"})
 	ctx := context.Background()
 	if out, err := c.GetGrant(ctx, "account"); err != nil || out.Grant == nil || out.FromCache {
 		t.Fatalf("initial lookup: %+v %v", out, err)
@@ -322,5 +333,62 @@ func TestTrustGrantInvalidationAndCancellation(t *testing.T) {
 	c.InvalidateGrantByHash("hash")
 	if out, err := c.GetGrant(ctx, "account"); err != nil || out.Grant == nil || out.FromCache || calls.Load() != 2 {
 		t.Fatalf("lookup after revocation: %+v %v (%d calls)", out, err, calls.Load())
+	}
+}
+
+func TestTrustReplayDisabledByDefault(t *testing.T) {
+	calls := 0
+	client := mustTrustClient(t, TrustClientOptions{SecretKey: "synthetic", HTTPClient: &http.Client{
+		Transport: trustTestTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			return trustTestReply(http.StatusServiceUnavailable, ""), nil
+		}),
+	}})
+	ctx := context.Background()
+	if out, err := client.Checkpoint(ctx, TrustCheckpointInput{Email: "example@example.com"}); err != nil || !out.Degraded {
+		t.Fatalf("checkpoint: %+v %v", out, err)
+	}
+	if sent, err := client.FlushPendingReplays(ctx); err != nil || sent != 0 {
+		t.Fatalf("disabled replay: sent=%d err=%v", sent, err)
+	}
+	if calls != 1 || len(client.pending) != 0 {
+		t.Fatalf("default client buffered identity evidence, calls=%d pending=%d", calls, len(client.pending))
+	}
+}
+
+func TestTrustLegacyProxyHeaders(t *testing.T) {
+	r := httptest.NewRequest("GET", "https://example.com", nil)
+	r.Header.Set("CF-Connecting-IP", "203.0.113.1")
+	r.Header.Set("X-Forwarded-For", "203.0.113.2, 192.0.2.1")
+	r.Header.Set("X-Real-IP", "203.0.113.3")
+	legacy := TrustRequestOptions{TrustedProxyHeaders: true}
+	if got := ExtractTrustRequest(r, legacy).Request.IP; got != "203.0.113.1" {
+		t.Errorf("legacy Cloudflare address: %q", got)
+	}
+	r.Header.Set("CF-Connecting-IP", "invalid")
+	if got := ExtractTrustRequest(r, legacy).Request.IP; got != "203.0.113.2" {
+		t.Errorf("legacy forwarded address: %q", got)
+	}
+	if got := ExtractTrustRequest(r, TrustRequestOptions{TrustedProxyHeaders: true, TrustedProxyHops: 1}).Request.IP; got != "192.0.2.1" {
+		t.Errorf("explicit hop precedence: %q", got)
+	}
+	if got := ExtractTrustRequest(r, TrustRequestOptions{TrustedProxyHeaders: true, TrustCloudflareHeader: true}).Request.IP; got != "" {
+		t.Errorf("explicit Cloudflare trust fell back to legacy headers: %q", got)
+	}
+	r.Header.Del("X-Forwarded-For")
+	if got := ExtractTrustRequest(r, legacy).Request.IP; got != "203.0.113.3" {
+		t.Errorf("legacy real IP: %q", got)
+	}
+	client := mustTrustClient(t, TrustClientOptions{SecretKey: "synthetic", TrustedProxyHeaders: true})
+	if got := client.resolveTrustRequest(context.Background(), TrustCheckpointInput{IncomingRequest: r}).Request.IP; got != "203.0.113.3" {
+		t.Errorf("client ignored legacy proxy setting: %q", got)
+	}
+	no, yes := false, true
+	if got := client.resolveTrustRequest(context.Background(), TrustCheckpointInput{IncomingRequest: r, TrustedProxyHeaders: &no}).Request.IP; got != "" {
+		t.Errorf("request proxy opt-out ignored: %q", got)
+	}
+	client = mustTrustClient(t, TrustClientOptions{SecretKey: "synthetic"})
+	if got := client.resolveTrustRequest(context.Background(), TrustCheckpointInput{IncomingRequest: r, TrustedProxyHeaders: &yes}).Request.IP; got != "203.0.113.3" {
+		t.Errorf("request proxy opt-in ignored: %q", got)
 	}
 }

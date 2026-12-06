@@ -16,6 +16,7 @@ import (
 type TrustRequestOptions struct {
 	// IP is the caller-resolved address and takes precedence over any headers.
 	IP string
+	// Enable only behind a proxy that overwrites all client address headers.
 	// Deprecated: configure explicit proxy trust with TrustedProxyHops or TrustCloudflareHeader.
 	TrustedProxyHeaders bool
 	// Number of trusted proxies that append to X-Forwarded-For.
@@ -37,6 +38,10 @@ func trustText(s string, limit int) string {
 func trustIP(r *http.Request, opt TrustRequestOptions) string {
 	candidates := []string{opt.IP}
 	if opt.IP == "" {
+		if opt.TrustedProxyHeaders && opt.TrustedProxyHops == 0 && !opt.TrustCloudflareHeader {
+			xff, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
+			candidates = append(candidates, r.Header.Get("CF-Connecting-IP"), xff, r.Header.Get("X-Real-IP"))
+		}
 		if opt.TrustCloudflareHeader {
 			candidates = append(candidates, r.Header.Get("CF-Connecting-IP"))
 		}
@@ -135,13 +140,17 @@ func (c *TrustClient) resolveTrustRequest(ctx context.Context, input TrustCheckp
 		return input
 	}
 	opt := TrustRequestOptions{
+		TrustedProxyHeaders:   c.options.TrustedProxyHeaders,
 		TrustedProxyHops:      c.options.TrustedProxyHops,
 		TrustCloudflareHeader: c.options.TrustCloudflareHeader,
 		TrustPeerAddress:      c.options.TrustPeerAddress,
 	}
-	if input.TrustedProxyHeaders != nil && !*input.TrustedProxyHeaders {
-		opt.TrustedProxyHops = 0
-		opt.TrustCloudflareHeader = false
+	if input.TrustedProxyHeaders != nil {
+		opt.TrustedProxyHeaders = *input.TrustedProxyHeaders
+		if !opt.TrustedProxyHeaders {
+			opt.TrustedProxyHops = 0
+			opt.TrustCloudflareHeader = false
+		}
 	}
 	extracted := ExtractTrustRequest(incoming, opt)
 	if input.ActorToken == "" {

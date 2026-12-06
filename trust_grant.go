@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const maxTrustGrants = 1024
+const (
+	maxTrustGrants         = 1024
+	maxTrustGrantStaleness = 5 * time.Minute
+)
 
 type trustGrantKey struct {
 	id   string
@@ -26,6 +29,7 @@ type trustGrantCacheEntry struct {
 	grant        TrustGrant
 	etag         string
 	expires      time.Time
+	confirmedAt  time.Time
 }
 
 type TrustGrantOption func(*trustGrantKey)
@@ -56,77 +60,109 @@ func (c *TrustClient) GetGrant(ctx context.Context, accountID string, opts ...Tr
 	if err := ctx.Err(); err != nil {
 		return TrustGrantOutcome{}, err
 	}
-	if c.configErr != nil {
-		return TrustGrantOutcome{}, c.configErr
-	}
 	key := trustGrantKey{id: accountID, kind: TrustAccountUser}
 	for _, option := range opts {
 		option(&key)
 	}
-	if accountID == "" || !validText(accountID, 256) || len(accountID) > 256 || !oneOf(key.kind, TrustAccountUser, TrustAccountOrg) {
-		return TrustGrantOutcome{}, errors.New("trust grant requires a valid account ID of at most 256 bytes and a supported account kind")
+	if accountID == "" || !validText(accountID, 256) || !oneOf(key.kind, TrustAccountUser, TrustAccountOrg) {
+		return TrustGrantOutcome{}, errors.New("trust grant requires a valid account ID of at most 256 UTF-16 code units and a supported account kind")
 	}
-	c.mu.Lock()
-	cached := c.grants[key]
-	epoch := c.grantEpoch
-	c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		cached := c.grants[key]
+		if cached != nil && time.Now().Before(cached.expires) {
+			outcome := TrustGrantOutcome{Grant: copyTrustGrant(cached.grant), FromCache: true}
+			c.mu.Unlock()
+			return outcome, nil
+		}
+		if pending := c.grantRefreshes[key]; pending != nil {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return TrustGrantOutcome{}, ctx.Err()
+			case <-pending:
+				if err := ctx.Err(); err != nil {
+					return TrustGrantOutcome{}, err
+				}
+				continue
+			}
+		}
+		pending := make(chan struct{})
+		c.grantRefreshes[key] = pending
+		epoch := c.grantEpoch
+		c.mu.Unlock()
+
+		outcome, reason, retry, err := c.refreshTrustGrant(ctx, key, cached, epoch, pending)
+		if reason == "" {
+			return outcome, err
+		}
+		c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if retry && c.grantEpoch == epoch && cached != nil && c.grants[key] == cached &&
+			time.Since(cached.confirmedAt) < maxTrustGrantStaleness {
+			return TrustGrantOutcome{Degraded: true, Grant: copyTrustGrant(cached.grant), FromCache: true}, nil
+		}
+		return TrustGrantOutcome{Degraded: true}, nil
+	}
+}
+
+func (c *TrustClient) refreshTrustGrant(ctx context.Context, key trustGrantKey, cached *trustGrantCacheEntry, epoch uint64, pending chan struct{}) (outcome TrustGrantOutcome, reason TrustDegradedReason, retry bool, err error) {
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// A revocation can arrive before a cold lookup learns the account hash.
+		if c.grantEpoch != epoch && err == nil {
+			outcome = TrustGrantOutcome{Degraded: true}
+		}
+		delete(c.grantRefreshes, key)
+		close(pending)
+	}()
 	var etag string
 	if cached != nil {
-		if time.Now().Before(cached.expires) {
-			return TrustGrantOutcome{Grant: copyTrustGrant(cached.grant), FromCache: true}, nil
-		}
 		etag = cached.etag
 	}
+	accountID := key.id
 	escaped := url.PathEscape(accountID)
 	if accountID == "." || accountID == ".." {
 		escaped = strings.ReplaceAll(accountID, ".", "%2E")
 	}
 	reply, reason, err := c.trustRequest(ctx, http.MethodGet, "/v1/trust/grants/"+escaped+"?accountKind="+url.QueryEscape(key.kind), nil, etag)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return TrustGrantOutcome{}, ctxErr
+		return TrustGrantOutcome{}, "", false, ctxErr
 	}
-	if err == nil {
-		switch reply.status {
-		case http.StatusNotFound:
-			c.storeTrustGrant(key, epoch, cached, nil)
-			return TrustGrantOutcome{}, nil
-		case http.StatusNotModified:
-			if cached != nil && etag != "" {
-				if validator := reply.header.Get("ETag"); validator != "" {
-					etag = validator
-				}
-				if len(reply.header.Values("Cache-Control")) == 0 {
-					reply.header["Cache-Control"] = cached.cacheControl
-				}
-				c.cacheTrustGrant(key, epoch, cached, cached.grant, etag, reply.header)
-				return TrustGrantOutcome{Grant: copyTrustGrant(cached.grant), FromCache: true}, nil
-			}
-			reason, err = "invalid_response", errors.New("trust grant returned 304 without a cached validator")
-		case http.StatusOK:
-			grant, valid := parseTrustGrant(reply.body, key.kind)
-			if valid {
-				c.cacheTrustGrant(key, epoch, cached, grant, reply.header.Get("ETag"), reply.header)
-				return TrustGrantOutcome{Grant: copyTrustGrant(grant)}, nil
-			}
-			reason, err = "invalid_response", errors.New("invalid trust grant")
-		default:
-			reason, err = "http_error", fmt.Errorf("trust grant returned HTTP %d", reply.status)
+	if err != nil {
+		return TrustGrantOutcome{}, reason, oneOf(reason, "timeout", "network_error", "read_error"), err
+	}
+	switch reply.status {
+	case http.StatusNotFound:
+		c.storeTrustGrant(key, epoch, nil)
+		return TrustGrantOutcome{}, "", false, nil
+	case http.StatusNotModified:
+		if etag == "" {
+			return TrustGrantOutcome{}, "invalid_response", false, errors.New("trust grant returned 304 without a cached validator")
 		}
+		if validator := reply.header.Get("ETag"); validator != "" {
+			etag = validator
+		}
+		if len(reply.header.Values("Cache-Control")) == 0 {
+			reply.header["Cache-Control"] = cached.cacheControl
+		}
+		c.cacheTrustGrant(key, epoch, cached.grant, etag, reply.header)
+		return TrustGrantOutcome{Grant: copyTrustGrant(cached.grant), FromCache: true}, "", false, nil
+	case http.StatusOK:
+		grant, valid := parseTrustGrant(reply.body, key.kind)
+		if !valid {
+			return TrustGrantOutcome{}, "invalid_response", false, errors.New("invalid trust grant")
+		}
+		c.cacheTrustGrant(key, epoch, grant, reply.header.Get("ETag"), reply.header)
+		return TrustGrantOutcome{Grant: copyTrustGrant(grant)}, "", false, nil
+	default:
+		return TrustGrantOutcome{}, "http_error", trustRetryableHTTPStatus(reply.status), fmt.Errorf("trust grant returned HTTP %d", reply.status)
 	}
-	if reason == "" {
-		return TrustGrantOutcome{}, err
-	}
-	c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
-	c.mu.Lock()
-	cached = c.grants[key]
-	c.mu.Unlock()
-	if cached != nil {
-		return TrustGrantOutcome{Degraded: true, Grant: copyTrustGrant(cached.grant), FromCache: true}, nil
-	}
-	return TrustGrantOutcome{Degraded: true}, nil
 }
 
-func (c *TrustClient) cacheTrustGrant(key trustGrantKey, epoch uint64, previous *trustGrantCacheEntry, grant TrustGrant, etag string, header http.Header) {
+func (c *TrustClient) cacheTrustGrant(key trustGrantKey, epoch uint64, grant TrustGrant, etag string, header http.Header) {
 	policy := header.Values("Cache-Control")
 	ttl := int64(60)
 	revalidate := false
@@ -134,7 +170,7 @@ func (c *TrustClient) cacheTrustGrant(key trustGrantKey, epoch uint64, previous 
 		name, value, _ := strings.Cut(strings.TrimSpace(directive), "=")
 		switch strings.ToLower(name) {
 		case "no-store":
-			c.storeTrustGrant(key, epoch, previous, nil)
+			c.storeTrustGrant(key, epoch, nil)
 			return
 		case "no-cache":
 			revalidate = true
@@ -150,20 +186,27 @@ func (c *TrustClient) cacheTrustGrant(key trustGrantKey, epoch uint64, previous 
 	if revalidate {
 		ttl = 0
 	}
-	c.storeTrustGrant(key, epoch, previous, &trustGrantCacheEntry{cacheControl: policy, grant: grant, etag: etag, expires: time.Now().Add(time.Duration(ttl) * time.Second)})
+	now := time.Now()
+	c.storeTrustGrant(key, epoch, &trustGrantCacheEntry{
+		cacheControl: policy,
+		grant:        grant,
+		etag:         etag,
+		expires:      now.Add(time.Duration(ttl) * time.Second),
+		confirmedAt:  now,
+	})
 }
 
-func (c *TrustClient) storeTrustGrant(key trustGrantKey, epoch uint64, previous, entry *trustGrantCacheEntry) {
+func (c *TrustClient) storeTrustGrant(key trustGrantKey, epoch uint64, entry *trustGrantCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.grantEpoch != epoch || c.grants[key] != previous {
-		return
-	}
 	if entry == nil {
 		delete(c.grants, key)
 		return
 	}
-	if previous == nil && len(c.grants) >= maxTrustGrants {
+	if c.grantEpoch != epoch {
+		return
+	}
+	if c.grants[key] == nil && len(c.grants) >= maxTrustGrants {
 		for evicted := range c.grants {
 			delete(c.grants, evicted)
 			break

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,34 +22,39 @@ import (
 const (
 	DefaultTrustEndpoint     = "https://api.agentrail.co"
 	maxTrustResponseBodySize = 1 << 20 // 1 MiB
+	trustReplayLifetime      = 23 * time.Hour
 )
 
 type TrustDegradedReason = string
 
 type TrustClientOptions struct {
-	TrustedProxyHeaders   bool // Deprecated: configure explicit proxy trust below.
+	// Enable only behind a proxy that overwrites all client address headers.
+	// Deprecated: configure explicit proxy trust with TrustedProxyHops or TrustCloudflareHeader.
+	TrustedProxyHeaders   bool
 	TrustedProxyHops      int
 	TrustCloudflareHeader bool
 	TrustPeerAddress      bool
-	MaxPendingReplays     int
-	OnDegraded            func(TrustDegradedReason, error)
-	Endpoint              string
-	SecretKey             string
-	HTTPClient            *http.Client
-	Timeout               time.Duration
-	OnError               func(context.Context, CaptureError)
+	// MaxPendingReplays bounds the opt-in queue for serialized checkpoints.
+	// Non-positive values disable replay.
+	MaxPendingReplays int
+	OnDegraded        func(TrustDegradedReason, error)
+	Endpoint          string
+	SecretKey         string
+	HTTPClient        *http.Client
+	Timeout           time.Duration
+	OnError           func(context.Context, CaptureError)
 }
 
 type TrustClient struct {
-	options    TrustClientOptions
-	client     http.Client
-	configErr  error
-	mu         sync.Mutex
-	pending    [][]byte
-	replaying  bool
-	inFlight   int
-	grantEpoch uint64
-	grants     map[trustGrantKey]*trustGrantCacheEntry
+	options        TrustClientOptions
+	client         http.Client
+	mu             sync.Mutex
+	pending        []trustReplay
+	replaying      bool
+	inFlight       int
+	grantEpoch     uint64
+	grants         map[trustGrantKey]*trustGrantCacheEntry
+	grantRefreshes map[trustGrantKey]chan struct{}
 }
 
 type TrustClientConfigError struct{ Status int }
@@ -57,15 +63,8 @@ func (e *TrustClientConfigError) Error() string {
 	return fmt.Sprintf("Agentrail refused the Actor Trust credential (HTTP %d)", e.Status)
 }
 
-func NewTrustClient(options TrustClientOptions) *TrustClient {
-	c, err := newTrustClient(options)
-	if err != nil {
-		return &TrustClient{configErr: err}
-	}
-	return c
-}
-
-func newTrustClient(options TrustClientOptions) (*TrustClient, error) {
+// NewTrustClient validates configuration and creates an Actor Trust client.
+func NewTrustClient(options TrustClientOptions) (*TrustClient, error) {
 	if strings.TrimSpace(options.SecretKey) == "" {
 		return nil, &ConfigurationError{Problem: "Actor Trust requires a secret key"}
 	}
@@ -82,10 +81,11 @@ func newTrustClient(options TrustClientOptions) (*TrustClient, error) {
 	if options.Timeout < 0 {
 		return nil, &ConfigurationError{Problem: "Actor Trust timeout must be positive"}
 	}
-	if options.MaxPendingReplays <= 0 {
-		options.MaxPendingReplays = 256
+	c := &TrustClient{
+		options:        options,
+		grants:         make(map[trustGrantKey]*trustGrantCacheEntry),
+		grantRefreshes: make(map[trustGrantKey]chan struct{}),
 	}
-	c := &TrustClient{options: options, grants: make(map[trustGrantKey]*trustGrantCacheEntry)}
 	if options.HTTPClient != nil {
 		c.client = *options.HTTPClient
 	}
@@ -220,18 +220,23 @@ func parseTrustOutcome(raw []byte) (TrustOutcome, bool) {
 	return outcome, true
 }
 
-// EvaluateCheckpoint evaluates a checkpoint. It is equivalent to Checkpoint.
+// EvaluateCheckpoint evaluates a checkpoint and returns a degraded allow on
+// caller cancellation or deadline. Use Checkpoint to receive the context error.
 func (c *TrustClient) EvaluateCheckpoint(ctx context.Context, input TrustCheckpointInput) (TrustOutcome, error) {
-	return c.Checkpoint(ctx, input)
+	outcome, err := c.Checkpoint(ctx, input)
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		reason := trustFailureReason(err, "network_error")
+		c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
+		return trustFailOpen(), nil
+	}
+	return outcome, err
 }
 
-// Checkpoint evaluates a checkpoint and queues transient failures in memory.
+// Checkpoint evaluates a checkpoint. When replay is enabled, it queues
+// transient failures in memory.
 func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput) (TrustCheckpointOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return TrustOutcome{}, err
-	}
-	if c.configErr != nil {
-		return TrustOutcome{}, c.configErr
 	}
 	if input.IdempotencyKey == "" {
 		input.IdempotencyKey = rand.Text()
@@ -241,6 +246,8 @@ func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput
 	if err != nil {
 		return TrustOutcome{}, err
 	}
+	// The server may store the idempotency key as soon as the request arrives.
+	expiresAt := time.Now().Add(trustReplayLifetime)
 	outcome, failure, retry, err := c.sendCheckpoint(ctx, body)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return TrustOutcome{}, ctxErr
@@ -248,11 +255,12 @@ func (c *TrustClient) Checkpoint(ctx context.Context, input TrustCheckpointInput
 	if failure == "" {
 		return outcome, err
 	}
-	if retry {
+	if retry && c.options.MaxPendingReplays > 0 && time.Now().Before(expiresAt) {
 		c.mu.Lock()
+		c.pending = pruneTrustReplays(c.pending, time.Now())
 		full := len(c.pending)+c.inFlight >= c.options.MaxPendingReplays
 		if !full {
-			c.pending = append(c.pending, body)
+			c.pending = append(c.pending, trustReplay{body: body, expiresAt: expiresAt})
 		}
 		c.mu.Unlock()
 		if full {
@@ -282,7 +290,7 @@ func (c *TrustClient) sendCheckpoint(ctx context.Context, body []byte) (TrustOut
 		return TrustOutcome{}, reason, oneOf(reason, "timeout", "network_error", "read_error"), err
 	}
 	if reply.status < 200 || reply.status >= 300 {
-		retry := reply.status == 408 || reply.status == 429 || (reply.status >= 500 && reply.status < 600)
+		retry := trustRetryableHTTPStatus(reply.status)
 		return TrustOutcome{}, "http_error", retry, fmt.Errorf("checkpoint returned HTTP %d", reply.status)
 	}
 	if !json.Valid(reply.body) {
@@ -293,6 +301,10 @@ func (c *TrustClient) sendCheckpoint(ctx context.Context, body []byte) (TrustOut
 		return TrustOutcome{}, "invalid_response", false, errors.New("invalid checkpoint verdict")
 	}
 	return outcome, "", false, nil
+}
+
+func trustRetryableHTTPStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || (status >= 500 && status < 600)
 }
 
 type trustReply struct {
@@ -348,49 +360,66 @@ func trustFailureReason(err error, fallback TrustDegradedReason) TrustDegradedRe
 	return fallback
 }
 
+type trustReplay struct {
+	body      []byte
+	expiresAt time.Time
+}
+
+func pruneTrustReplays(pending []trustReplay, now time.Time) []trustReplay {
+	return slices.DeleteFunc(pending, func(replay trustReplay) bool { return !now.Before(replay.expiresAt) })
+}
+
 // FlushPendingReplays attempts the queued checkpoints once and returns the
-// number acknowledged. A concurrent flush returns zero while this one runs.
-func (c *TrustClient) FlushPendingReplays(ctx context.Context) int {
+// number acknowledged. A credential error stops the flush and keeps the
+// rejected checkpoint at the head of the queue until its original expiry.
+// A concurrent flush returns zero and nil while this one runs.
+func (c *TrustClient) FlushPendingReplays(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	if c.replaying {
 		c.mu.Unlock()
-		return 0
+		return 0, nil
 	}
-	batch := c.pending
+	batch := pruneTrustReplays(c.pending, time.Now())
 	c.pending = nil
 	c.inFlight = len(batch)
 	c.replaying = true
 	c.mu.Unlock()
-	var retained [][]byte
+	var retained []trustReplay
 	sent := 0
-	for index, body := range batch {
-		if ctx.Err() != nil {
-			retained = append(retained, batch[index:]...)
-			break
-		}
-		_, reason, retry, err := c.sendCheckpoint(ctx, body)
-		if ctx.Err() != nil && err != nil {
-			retained = append(retained, batch[index:]...)
-			break
-		}
-		if err != nil {
-			if retry {
-				retained = append(retained, body)
-			}
-			if reason == "" {
-				retained = append(retained, batch[index+1:]...)
-				c.reportDegraded(ctx, "trust_replay_failed", "configuration_error", err)
-				break
-			}
-			c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
+	var flushErr error
+	for index, replay := range batch {
+		if !time.Now().Before(replay.expiresAt) {
 			continue
 		}
-		sent++
+		if flushErr = ctx.Err(); flushErr != nil {
+			retained = append(retained, batch[index:]...)
+			break
+		}
+		_, reason, retry, err := c.sendCheckpoint(ctx, replay.body)
+		if err == nil {
+			sent++
+			continue
+		}
+		if reason == "" {
+			flushErr = err
+			retained = slices.Insert(retained, 0, replay)
+			retained = append(retained, batch[index+1:]...)
+			c.reportDegraded(ctx, "trust_replay_failed", "configuration_error", err)
+			break
+		}
+		if flushErr = ctx.Err(); flushErr != nil {
+			retained = append(retained, batch[index:]...)
+			break
+		}
+		if retry {
+			retained = append(retained, replay)
+		}
+		c.reportDegraded(ctx, trustCaptureCode(reason), reason, err)
 	}
 	c.mu.Lock()
-	c.pending = append(retained, c.pending...)
+	c.pending = pruneTrustReplays(append(retained, c.pending...), time.Now())
 	c.inFlight = 0
 	c.replaying = false
 	c.mu.Unlock()
-	return sent
+	return sent, flushErr
 }

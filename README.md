@@ -94,9 +94,10 @@ Create a server-side client with your workspace API secret. Pass the incoming
 request context so a cancelled signup also cancels its checkpoint.
 
 ```go
-trust := agentrail.NewTrustClient(agentrail.TrustClientOptions{
+trust, err := agentrail.NewTrustClient(agentrail.TrustClientOptions{
     SecretKey: os.Getenv("AGENTRAIL_SECRET_KEY"),
 })
+if err != nil { return err }
 outcome, err := trust.Checkpoint(r.Context(), agentrail.TrustCheckpointInput{
     Surface: agentrail.TrustSurfaceAPI,
     Checkpoint: agentrail.TrustCheckpointSignup,
@@ -110,20 +111,27 @@ if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
 }
 ```
 
-The default client deadline is 400 ms. Caller cancellation and caller deadlines
-return the context error. A transient failure or invalid verdict yields
+The default client deadline is 400 ms. `Checkpoint` returns the context error on
+caller cancellation or deadline. `EvaluateCheckpoint` preserves its degraded
+allow on cancellation or deadline. A transient failure or invalid verdict yields
 `Degraded: true` and allows the request. Use `EffectiveTrustAction` for custom
-enforcement. Shadow recommendations always allow. Transient checkpoint failures are held
-in memory for `FlushPendingReplays(ctx)` with the original idempotency key.
-The queue defaults to 256 entries and drops new failures once full. It holds
-the serialized checkpoint fields you supplied, including any identity evidence,
-until replay succeeds or the client is discarded. To include an owner claim
+enforcement. Shadow recommendations always allow. To include an owner claim
 link in the JSON guidance, pass `TrustGuidanceOptions{ClaimURL: claimURL}`.
+
+Set `MaxPendingReplays` to a positive capacity to keep serialized checkpoints,
+including any supplied identity evidence, in memory after transient failures.
+Replay is disabled by default. A full queue drops new failures. Each entry
+expires 23 hours after the original attempt. `FlushPendingReplays(ctx)` returns
+the delivered count and an error. On HTTP 401 or 403 it returns a
+`*TrustClientConfigError` and keeps the rejected checkpoint at the front of the
+queue with its original idempotency key and expiry.
 
 To supply the client IP, set `TrustRequestOptions.IP` to a verified address,
 configure `TrustedProxyHops` with the number of trusted proxies that append to
 `X-Forwarded-For`, or enable `TrustPeerAddress` for direct connections. Enable
-`TrustCloudflareHeader` when your edge verifies Cloudflare supplied it. The helper
+`TrustCloudflareHeader` when your edge verifies Cloudflare supplied it. The
+deprecated `TrustedProxyHeaders` option supports proxies that overwrite all
+client address headers when neither narrower option is set. The helper
 forwards a valid self-test marker and actor cookie on the checkpoint. CLI
 requests can carry the optional `mid` string (a salted 64-character lowercase
 hex digest). Use `CLIMachineID(workspaceID)` to derive a workspace-specific
@@ -131,14 +139,17 @@ identifier. For an MCP checkpoint, use `capturemcp.TrustRequestFacts(req)` to
 get the session protocol and capability names.
 
 Use `GetGrant(ctx, accountID)` to read the account's standing grant. Pass
-`WithTrustAccountKind(TrustAccountOrg)` for organizations. Check `Degraded`
-before relying on a cached result. A successful lookup with a nil grant means
-the account has no grant.
+`WithTrustAccountKind(TrustAccountOrg)` for organizations. A degraded lookup can
+include a cached grant after a transient failure if that grant was confirmed in
+the past five minutes. A successful lookup with a nil grant means the account
+has no grant.
 
-Use `VerifyTrustWebhook(rawBody, r.Header, secrets)` and check `result.OK`
+Use `VerifyTrustWebhookHeaders(rawBody, r.Header, secrets)` and check `result.OK`
 before calling `ParseTrustGrantRevokedWebhook(rawBody)`. Supply the exact
-received bytes. During the 24-hour rotation window, pass both active secrets and remove
-the previous one when its grace period ends. Delivery timestamps have a separate
+received bytes. For a boolean result, pass the signature header value into
+`VerifyTrustWebhook(rawBody, signatureHeader, secrets)`. During the 24-hour
+rotation window, pass both active secrets and remove the previous one when its
+grace period ends. Delivery timestamps have a separate
 five-minute tolerance. After verifying and parsing a revocation, call
 `InvalidateGrantByHash(event.AccountHash)` to evict it immediately.
 
