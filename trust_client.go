@@ -76,7 +76,7 @@ func NewTrustClient(options TrustClientOptions) (*TrustClient, error) {
 		return nil, &ConfigurationError{Problem: "Actor Trust requires an HTTP(S) endpoint"}
 	}
 	if options.Timeout == 0 {
-		options.Timeout = 400 * time.Millisecond
+		options.Timeout = 1000 * time.Millisecond
 	}
 	if options.Timeout < 0 {
 		return nil, &ConfigurationError{Problem: "Actor Trust timeout must be positive"}
