@@ -16,8 +16,8 @@ go test ./internal/handoff -run '^$' -fuzz FuzzParseAndVerify -fuzztime 10s
 scripts/check-consumer.sh
 # Beside otelhttp, Sentry and Datadog, in a module of its own:
 (cd coexistence && go test -race ./...)
-# Against a real Agentrail receiver (needs an Argus checkout, its dependencies and Docker):
-ARGUS_DIR=/path/to/argus integration/run.sh
+# Against a real Agentrail receiver (needs an Agentrail checkout, its dependencies and Docker):
+AGENTRAIL_DIR=/path/to/agentrail integration/run.sh
 ```
 
 - How each part behaves, in detail: [docs/how-it-works.md](docs/how-it-works.md)
