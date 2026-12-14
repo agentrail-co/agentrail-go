@@ -1,12 +1,12 @@
 # Agentrail Go SDK
 
 Public Go module for backend journey evidence. Reference behavior lives in
-`agentrail-co/agentrail-js` packages/node; collector schema belongs to Argus.
+`agentrail-co/agentrail-js` packages/node; collector schema belongs to Agentrail.
 
 - Read the implementation and README before changing behavior.
 - Run `go build ./...`, `go vet ./...`, `go test -race ./...` and
   `scripts/check-consumer.sh` before reporting completion.
-- Contract snapshots in `testdata/` are copied from Argus, never edited here.
+- Contract snapshots in `testdata/` are copied from Agentrail, never edited here.
 - Add meaningful behavioral tests; prove a realistic regression makes them fail.
 - Never retain unsanitized spans/logs in delivery queues or modify customer
   exporter input. Never export bodies, arguments, results or raw identity by default.

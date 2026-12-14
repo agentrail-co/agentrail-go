@@ -14,7 +14,7 @@ No production data, deployment, release tag, GitHub push or publication was used
 - `go test ./internal/handoff -run '^$' -fuzz FuzzParseAndVerify -fuzztime 10s`
 - `go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...`
 - `scripts/check-consumer.sh`
-- `ARGUS_DIR=/path/to/compatible/argus integration/run.sh`
+- `AGENTRAIL_DIR=/path/to/agentrail integration/run.sh`
 
 All commands passed. Vulnerability scanning reported no reachable vulnerabilities.
 The consumer gate installs an unpublished module archive through a temporary file
@@ -37,7 +37,7 @@ standalone external links.
 
 ## Receiver checks
 
-The compatibility worktree is based on Argus
+The compatibility worktree is based on the Agentrail receiver
 `e0690df0ef5fdece67991016ed97d980ce489bad`, with Go component recognition and docs.
 The original checkout was not modified by this work. The Go receiver runner's
 transient tests were removed after execution.
@@ -50,7 +50,7 @@ Using pinned Node 24.22.2 and pnpm 11.20.0:
 - Targeted OTLP normalization passed: 14 tests, after proving Go admission failed
   before the compatibility patch.
 - Existing OTLP ingestion integration passed: 8 tests.
-- Real Go-to-Argus/PostgreSQL/linker gate passed: one test, verifying four spans,
+- Real Go-to-Agentrail/PostgreSQL/linker gate passed: one test, verifying four spans,
   two entries, two logs, hashed principal/acting-user identity, canonical event
   names, supporting ancestry, exact log attachment and retry deduplication.
 - Public-docs typecheck and unit tests passed; the Go installation page remains
@@ -76,7 +76,7 @@ the minimum Go 1.26.0: `gofmt`, `go mod tidy -diff`, `go build`, `go vet`,
 `go test -race -count=1 ./...`, `GOTOOLCHAIN=go1.26.0 go test ./...`,
 `scripts/check-consumer.sh` (now compiles a milestone with performance evidence
 from another module) and `govulncheck` under go1.26.10, go1.26.11 and go1.27.4:
-no vulnerabilities found. The real receiver gate passed against Argus `main`
+no vulnerabilities found. The real receiver gate passed against Agentrail `main`
 b2030266e. Mutations caught: `encoding/json` replacing the JSON.stringify
 encoder in the operation hash, a 32-character truncated digest, the raw
 reference exported, the namespace left out of the hash, evidence copied to
@@ -92,7 +92,7 @@ the handoff fuzz target for 10 seconds, `GOTOOLCHAIN=go1.26.0 go test ./...`,
 `scripts/check-consumer.sh` (now compiles `mcp.Handler`, `mcp.Transport` and
 `MCPOptions` from another module) and `govulncheck` v1.9.0: no vulnerabilities
 found. Tests read attribute names and limits from `testdata/sdk-contract.json`.
-The real receiver gate was not run: the Argus contract was uncommitted.
+The real receiver gate was not run: the collector contract was uncommitted.
 Mutations caught: payloads exported with capture off, a redact hook's drop
 ignored, an oversized result sent whole instead of truncated, the JSON-RPC
 error code lost, an unknown-method request never given a transport span, a
@@ -154,7 +154,7 @@ added back, header values listed beside names, `host` added on HTTP/2,
 case, Accept-Encoding sent where Codex sent none, `url.full` not cut to the
 marker lane, the JSON-RPC id sent in memory, no HTTP status, a status on a
 legacy SSE answer, and the names list cut inside a name or not bounded. The
-real receiver gate was not run: it sends no MCP traffic, and the Argus change
+real receiver gate was not run: it sends no MCP traffic, and the collector change
 is not merged.
 
 ## 0.5.0 checks (one setup beside Sentry, Datadog and OpenTelemetry, toolchain go1.26.11)

@@ -1,7 +1,7 @@
 # Releasing agentrail-go
 
 The module is prepared as version 0.5.1, which changes only the copied
-collector contract (`testdata/sdk-contract.json`, argus #1025): the collector
+collector contract (`testdata/sdk-contract.json`): the collector
 now also leaves out the CloudFront, Fastly and Akamai header names, and this
 SDK, which sends every name, changes nothing it sends. 0.5.0 made one setup, `New`, which runs beside
 Sentry, Datadog and the application's own OpenTelemetry. Agentrail's current span
@@ -23,26 +23,20 @@ the first tag; v0.2.1 changed only the README. Tagging, pushing and
 production deployment are separate operator steps; the build does not perform them.
 
 1. 0.5.0 needs no collector change. The public Go guides describe the removed
-   existing-OpenTelemetry setup until the Argus docs change for 0.5.0 is live;
-   publish it with the tag. 0.4.0 needed the Argus CLI journeys change (branch
-   `feat/cli-journeys`, commit
-   `92f514c7f`; `testdata/README.md` names the commit `testdata/sdk-contract.json`
-   copies now) on production before
-   it is tagged: an older collector drops the `agentrail.cli.*` attributes and
-   keeps the rest of the span, so nothing breaks, but no CLI run joins a journey
-   until it is live. The companion Argus recognition of `agentrail-go` (argus #547) is on
-   production. Workflow and plugin evidence needs a collector that accepts the
-   `agentrail.operation.*`, `agentrail.workflow.*` and `agentrail.plugin.*`
-   attributes (argus #600 and later), also on production. MCP transport and
-   handler spans, and payloads, need the Argus Agent tools change (branch
-   `feat/mcp-analytics`) on production before 0.3.0 is tagged, and so does the
-   collector that ranks a thrown handler above `IsError` (Argus commit
-   `78f9621d4`, branch `fix/release-621-prod-check`); an older collector drops
-   the new attributes. `testdata/sdk-contract.json` copies Argus commit
-   `7ec113b24` (agentrail-co/argus#659, in the stack from #653 to #661), whose
-   collector reads the MCP request facts. A collector without it ignores those attributes and
-   keeps the rest of the span, so it need not deploy first, but no journey reads
-   header facts from a Go MCP span until it is on production. Existing OTLP endpoints must be enabled. No database migration
+   existing-OpenTelemetry setup until the docs update for 0.5.0 is live;
+   publish it with the tag. 0.4.0 needed CLI journeys support in the collector
+   (`testdata/README.md` describes the copied `testdata/sdk-contract.json`) on
+   production before it is tagged: an older collector drops the
+   `agentrail.cli.*` attributes and keeps the rest of the span, so nothing
+   breaks, but no CLI run joins a journey until it is live. Companion collector
+   recognition of `agentrail-go` is on production. Workflow and plugin evidence
+   needs a collector that accepts the `agentrail.operation.*`,
+   `agentrail.workflow.*` and `agentrail.plugin.*` attributes, also on
+   production. MCP transport and handler spans, payloads, handler-error
+   ranking, and MCP request facts likewise require collector support on
+   production; an older collector ignores unrecognized attributes and keeps the
+   rest of the span, so it need not deploy first, though no journey reads those
+   fields until the collector is updated. Existing OTLP endpoints must be enabled. No database migration
    or new source enum is needed; backend credentials currently have kind `node`.
 2. Merge the SDK branch into the GitHub repository and run CI. Before tagging,
    run the real receiver gate against the deployed-code revision locally with

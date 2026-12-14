@@ -1,8 +1,7 @@
 # Collector contract provenance
 
-`sdk-contract.json` is copied byte for byte from Argus
-`apps/api/sdk-contract.json` at commit
-`8961ec449aa138e08b3bad13efa33d8b3707ad41`, branch `t3/actor-trust-pr5-web-ui`.
+`sdk-contract.json` is copied byte for byte from Agentrail's
+`apps/api/sdk-contract.json`.
 It includes MCP transport and handler spans, `otlp.mcpAttributes`,
 `otlp.mcpSpans`, payload capture and the `otlp.limits`, the HTTP request facts
 of `otlp.mcpSpans.requestFacts` with `otlp.mcpRequestFacts`,
@@ -12,8 +11,8 @@ header a customer's CLI sends, how it is read, and its vectors), with
 and the event's `cli` (SHA-256
 `9e2044ba2c61709e6a913e567b075e4dd432e418b45569c1960ddf02485d6e37`).
 
-Do not edit it in this repository. Update the receiver contract in Argus, copy
-its generated snapshot and record the revision here. The SDK uses upstream OTLP
+Do not edit it in this repository. Update the receiver contract in Agentrail, copy
+its generated snapshot and record the SHA-256 here. The SDK uses upstream OTLP
 protobuf definitions; the contract's decoded examples are test evidence rather
 than a custom transport. Handoff/marker subsets and reproducible JavaScript
 interoperability vectors are in `interoperability/`; `operations.json` holds
@@ -24,5 +23,5 @@ checkout.
 
 The Go-specific receiver recognition patch accompanies the initial SDK release.
 It adds `agentrail-go` beside `agentrail-node` for identity/milestone semantics
-(argus #547; `agentrail-python` is added the same way);
+(`agentrail-python` is added the same way);
 no endpoint, credential type or schema changes are required.
