@@ -113,7 +113,7 @@ if guidance := agentrail.FormatAgentTrustResponse(outcome); guidance != nil {
 }
 ```
 
-The default client deadline is 400 ms. `Checkpoint` returns the context error on
+The default client deadline is 1 second. `Checkpoint` returns the context error on
 caller cancellation or deadline. `EvaluateCheckpoint` preserves its degraded
 allow on cancellation or deadline. A transient failure or invalid verdict yields
 `Degraded: true` and allows the request. Use `EffectiveTrustAction` for custom
