@@ -1,7 +1,9 @@
 # Collector contract provenance
 
-`sdk-contract.json` is copied byte for byte from Agentrail's
-`apps/api/sdk-contract.json`.
+`sdk-contract.json` is the contract of the collector Agentrail hosts, copied byte
+for byte and the same file as agentrail-js's `packages/contract/sdk-contract.json`.
+The open-source collector's `apps/api/sdk-contract.json` lacks Actor Trust's
+additions, so do not copy that one here.
 It includes MCP transport and handler spans, `otlp.mcpAttributes`,
 `otlp.mcpSpans`, payload capture and the `otlp.limits`, the HTTP request facts
 of `otlp.mcpSpans.requestFacts` with `otlp.mcpRequestFacts`,
@@ -9,10 +11,14 @@ of `otlp.mcpSpans.requestFacts` with `otlp.mcpRequestFacts`,
 header a customer's CLI sends, how it is read, and its vectors), with
 `otlp.cliAttributes` and `otlp.cliSpans`, which this SDK's middleware sends,
 and the event's `cli` (SHA-256
-`9e2044ba2c61709e6a913e567b075e4dd432e418b45569c1960ddf02485d6e37`).
+`e2d8a086a7c54df63e8978bdbffa7bd79d80cae9d6c9d9cc6275ca7bc5b92468`).
 
-Do not edit it in this repository. Update the receiver contract in Agentrail, copy
-its generated snapshot and record the SHA-256 here. The SDK uses upstream OTLP
+An event's `session.source` says where a site's edge got a session id. This SDK
+sends no such event: it sends the hash of an MCP or CLI session on its spans, and
+the collector names the session by its kind.
+
+Do not edit it in this repository. Take a newer one from agentrail-js, copy
+it byte for byte and record the SHA-256 here. The SDK uses upstream OTLP
 protobuf definitions; the contract's decoded examples are test evidence rather
 than a custom transport. Handoff/marker subsets and reproducible JavaScript
 interoperability vectors are in `interoperability/`; `operations.json` holds
