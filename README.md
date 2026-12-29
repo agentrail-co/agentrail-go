@@ -155,6 +155,60 @@ grace period ends. Delivery timestamps have a separate
 five-minute tolerance. After verifying and parsing a revocation, call
 `InvalidateGrantByHash(event.AccountHash)` to evict it immediately.
 
+## Agent Gateway
+
+The `gateway` subpackage (`github.com/agentrail-co/agentrail-go/gateway`) verifies
+signed Agent Gateway ES256 assertions offline against your gateway's cached JWKS
+and propagates W3C Trace Context and caller baggage to downstream HTTP and MCP
+calls. It uses only the Go standard library and OpenTelemetry API packages (no
+OpenTelemetry SDK dependency).
+
+```go
+verifier, err := gateway.NewVerifier(gateway.Config{
+	Issuer:   "https://acme.agents.agentrail.co",
+	Audience: "https://api.example.com",
+})
+if err != nil {
+	return err
+}
+
+claims, err := verifier.Verify(r.Context(), r.Header)
+if err != nil {
+	http.Error(w, "invalid gateway assertion", http.StatusUnauthorized)
+	return
+}
+
+call := gateway.Read(r.Header, mcpMeta, claims)
+ctx := gateway.Attach(r.Context(), call)
+
+// Propagate trace context and proven caller baggage to downstream HTTP or MCP calls:
+for k, vals := range gateway.OutboundHeaders(ctx) {
+	downstreamReq.Header[k] = vals
+}
+downstreamMeta := gateway.OutboundMeta(ctx)
+```
+
+`Verify` checks `X-Agentrail-Gateway-Assertion` first (failing closed on any
+invalid token, including a wrong `typ`) and falls back to
+`Authorization: Bearer` only when that header is absent. When falling back to
+`Authorization: Bearer`, non-`gw+jwt` bearer tokens (such as opaque application
+tokens or your own OAuth/OIDC JWTs with `typ` `"JWT"` or `"at+jwt"`) are treated
+as your application's own credentials and return `(nil, nil)` with
+`Call.Proven == false`. `Call.Proven` is true only when a verified assertion
+includes `agent_identity_id`. Forged `ar.*` entries in inbound baggage or
+`_meta` set `Call.Mismatch = true` and are dropped in favor of the verified
+claims. Unproven `ar.*` entries are never forwarded, and `OutboundHeaders` never
+emits `Authorization` or `X-Agentrail-Gateway-Assertion`. If a local
+OpenTelemetry child span is active on `ctx`, `OutboundHeaders` and
+`OutboundMeta` automatically upgrade `traceparent` and `tracestate` to that
+span.
+
+Send `OutboundHeaders` only to your own internal services, as its `baggage`
+carries customer and session identifiers (`ar.*`). Do not merge
+`OutboundHeaders` onto a client transport where OpenTelemetry HTTP
+auto-instrumentation (such as `otelhttp.NewTransport`) already injects
+`traceparent`, or outgoing requests will carry duplicate `traceparent` headers.
+
 ## Beside Sentry, Datadog and OpenTelemetry
 
 A server that already runs Sentry, Datadog or its own OpenTelemetry uses the same

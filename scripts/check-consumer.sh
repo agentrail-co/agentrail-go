@@ -45,6 +45,7 @@ import (
  "net/http"
  "testing"
  agentrail "github.com/agentrail-co/agentrail-go"
+ "github.com/agentrail-co/agentrail-go/gateway"
  capturemcp "github.com/agentrail-co/agentrail-go/mcp"
  captureslog "github.com/agentrail-co/agentrail-go/slog"
  "log/slog"
@@ -61,6 +62,11 @@ func TestPublicInstallation(t *testing.T){
  st,_ := sdk.NewInMemoryTransports()
  _ = capturemcp.Transport(c,st)
  _ = agentrail.MCPOptions{CapturePayloads:true,Redact:func(p agentrail.MCPPayload)(agentrail.MCPPayload,bool){return p,false}}
+ gv,err := gateway.NewVerifier(gateway.Config{Issuer:"https://acme.agents.example.test",Audience:"https://api.example.com"}); if err!=nil { t.Fatal(err) }
+ _ = gv
+ gctx := gateway.Attach(context.Background(), gateway.Read(nil, nil, nil))
+ _ = gateway.OutboundHeaders(gctx)
+ _ = gateway.OutboundMeta(gctx)
  if err:=c.Shutdown(context.Background());err!=nil{t.Fatal(err)}
 }
 GO
