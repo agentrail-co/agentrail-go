@@ -5924,6 +5924,36 @@
         }
       },
       {
+        "name": "rejected_assertion_does_not_fall_back_to_authorization",
+        "headers": {
+          "x-agentrail-gateway-assertion": "eyJhbGciOiJFUzI1NiIsInR5cCI6Imd3K2p3dCIsImtpZCI6ImdXanQ3bm1CMXVkeUZwTFlWcDBTeEpuSThsSkV2bDdxOEFGWVpScW5HVjgifQ.eyJpc3MiOiJodHRwczovL2JldGEuYWdlbnRzLmV4YW1wbGUudGVzdCIsImF1ZCI6Imh0dHBzOi8vYXBpLmV4YW1wbGUuY29tIiwic3ViIjoiZXhhbXBsZS1zdWJqZWN0IiwidXNlcl9pZCI6ImV4YW1wbGUtY3VzdG9tZXIiLCJhZ2VudF9pZCI6ImV4YW1wbGUtY2xpZW50IiwiYWdlbnRfaWRlbnRpdHlfaWQiOiJlYTg0YzYxNS1jNDUwLTRmZmYtODQ2My1iY2MwNjMxNTQ4ZTgiLCJhZ2VudF9ncmFkZSI6InZlcmlmaWVkIiwidmVyaWZpY2F0aW9uX21ldGhvZCI6InBhcCIsImdyYW50X2lkIjoiOTllMzgyY2UtODQ4MS00Mzk2LWE2ZjktODhjMTU1MjMwNGJkIiwic2Vzc2lvbl9oYXNoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNjb3BlIjoib3JkZXJzOnJlYWQgb3JkZXJzOndyaXRlIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAxMjAsImp0aSI6IjBmNGIwYTUzLTZhMGMtNGE1ZS05ZDQzLTBjMWY2ZjFmN2ExMSJ9.PkOIwu4KvF684pu9aBVAXFt1JTRbxGaK4LH87nxQe5bQGe4acVuPaLhCtkQeuIR9D_niF0WBFmgXPiPm4labfA",
+          "authorization": "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6Imd3K2p3dCIsImtpZCI6ImdXanQ3bm1CMXVkeUZwTFlWcDBTeEpuSThsSkV2bDdxOEFGWVpScW5HVjgifQ.eyJpc3MiOiJodHRwczovL2FjbWUuYWdlbnRzLmV4YW1wbGUudGVzdCIsImF1ZCI6Imh0dHBzOi8vYXBpLmV4YW1wbGUuY29tIiwic3ViIjoiZXhhbXBsZS1zdWJqZWN0IiwidXNlcl9pZCI6ImV4YW1wbGUtY3VzdG9tZXIiLCJhZ2VudF9pZCI6ImV4YW1wbGUtY2xpZW50IiwiYWdlbnRfaWRlbnRpdHlfaWQiOiJlYTg0YzYxNS1jNDUwLTRmZmYtODQ2My1iY2MwNjMxNTQ4ZTgiLCJhZ2VudF9ncmFkZSI6InZlcmlmaWVkIiwidmVyaWZpY2F0aW9uX21ldGhvZCI6InBhcCIsImdyYW50X2lkIjoiOTllMzgyY2UtODQ4MS00Mzk2LWE2ZjktODhjMTU1MjMwNGJkIiwic2Vzc2lvbl9oYXNoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNjb3BlIjoib3JkZXJzOnJlYWQgb3JkZXJzOndyaXRlIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAxMjAsImp0aSI6IjBmNGIwYTUzLTZhMGMtNGE1ZS05ZDQzLTBjMWY2ZjFmN2ExMSJ9.-iFolU2blrLS7_We4HUwySTqlJkfiz9w9ejkU9DJLD8ysm1qdjHa45-8cbV0xee1C0a3vKgIyDu6BqZJ3XVQLA",
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+          "baggage": "tenant=blue,ar.session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,ar.grant=99e382ce%2D8481%2D4396%2Da6f9%2D88c1552304bd,ar.agent=ea84c615%2Dc450%2D4fff%2D8463%2Dbcc0631548e8,ar.customer=example%2Dsubject"
+        },
+        "meta": null,
+        "read": {
+          "proven": false,
+          "mismatch": false,
+          "caller": {
+            "subject": "example-subject",
+            "agentIdentityId": "ea84c615-c450-4fff-8463-bcc0631548e8",
+            "grantId": "99e382ce-8481-4396-a6f9-88c1552304bd",
+            "sessionHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+          "tracestate": null
+        },
+        "outboundHeaders": {
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+          "baggage": "tenant=blue"
+        },
+        "outboundMeta": {
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+          "baggage": "tenant=blue"
+        }
+      },
+      {
         "name": "assertion_of_an_older_gateway",
         "headers": {
           "x-agentrail-gateway-assertion": "eyJhbGciOiJFUzI1NiIsInR5cCI6Imd3K2p3dCIsImtpZCI6ImdXanQ3bm1CMXVkeUZwTFlWcDBTeEpuSThsSkV2bDdxOEFGWVpScW5HVjgifQ.eyJpc3MiOiJodHRwczovL2FjbWUuYWdlbnRzLmV4YW1wbGUudGVzdCIsImF1ZCI6Imh0dHBzOi8vYXBpLmV4YW1wbGUuY29tIiwic3ViIjoiZXhhbXBsZS1zdWJqZWN0IiwidXNlcl9pZCI6ImV4YW1wbGUtY3VzdG9tZXIiLCJhZ2VudF9pZCI6ImV4YW1wbGUtY2xpZW50IiwiYWdlbnRfZ3JhZGUiOiJ2ZXJpZmllZCIsInZlcmlmaWNhdGlvbl9tZXRob2QiOiJwYXAiLCJncmFudF9pZCI6Ijk5ZTM4MmNlLTg0ODEtNDM5Ni1hNmY5LTg4YzE1NTIzMDRiZCIsInNlc3Npb25faGFzaCI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzY29wZSI6Im9yZGVyczpyZWFkIG9yZGVyczp3cml0ZSIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMTIwLCJqdGkiOiIwZjRiMGE1My02YTBjLTRhNWUtOWQ0My0wYzFmNmYxZjdhMTEifQ.XS8QmjohuFVcHDDHZXfme86ORwIP0zLDe8p1FLaVVdoAALVztmfM1YJPc--2sQOT9lqYkJ0h0MA3V1juC9vXvA",

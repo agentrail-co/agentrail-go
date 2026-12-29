@@ -13,7 +13,7 @@ header a customer's CLI sends, how it is read, and its vectors), with
 the event's `cli`, and `gatewayCall` (the signed Agent Gateway assertion,
 negative verification vectors, and trace/baggage/`_meta` propagation cases)
 (SHA-256
-`0d4071eba6a9b76a02e59c561f856e496d5b43e7a041cd3ece4c5aee3f0d5120`).
+`d8868f5d3a0c2a8b7a560cbf0faea8243cec8e0f6a63cdbd16480accf246f8e1`).
 
 An event's `session.source` says where a site's edge got a session id. This SDK
 sends no such event: it sends the hash of an MCP or CLI session on its spans, and

@@ -318,12 +318,12 @@ func TestContractInvalidTokens(t *testing.T) {
 	}
 }
 
-// This fails if any of the 11 propagationCases contract vectors diverges on Read,
+// This fails if any of the 12 propagationCases contract vectors diverges on Read,
 // Attach, FromContext, OutboundHeaders, or OutboundMeta.
 func TestContractPropagationCases(t *testing.T) {
 	c := loadGatewayContract(t)
-	if len(c.PropagationCases) != 11 {
-		t.Fatalf("expected 11 propagationCases vectors, got %d", len(c.PropagationCases))
+	if len(c.PropagationCases) != 12 {
+		t.Fatalf("expected 12 propagationCases vectors, got %d", len(c.PropagationCases))
 	}
 
 	for _, tc := range c.PropagationCases {
@@ -339,9 +339,10 @@ func TestContractPropagationCases(t *testing.T) {
 
 			claims, verifyErr := v.Verify(context.Background(), headers)
 			switch tc.Name {
-			case "assertion_of_another_workspace":
-				if verifyErr == nil {
-					t.Fatal("expected wrong-workspace assertion to fail verification")
+			case "assertion_of_another_workspace", "rejected_assertion_does_not_fall_back_to_authorization":
+				var verr *gateway.VerificationError
+				if !errors.As(verifyErr, &verr) || verr.Code != gateway.ErrCodeInvalidIssuer {
+					t.Fatalf("expected ErrCodeInvalidIssuer, got %v", verifyErr)
 				}
 			default:
 				if verifyErr != nil {
