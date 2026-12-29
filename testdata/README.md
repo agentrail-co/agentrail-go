@@ -10,8 +10,10 @@ of `otlp.mcpSpans.requestFacts` with `otlp.mcpRequestFacts`,
 `otlp.headerNames`, the browser trust payload, the optional CLI machine digest and self-test marker, `cliHeader` (the `x-agentrail-cli`
 header a customer's CLI sends, how it is read, and its vectors), with
 `otlp.cliAttributes` and `otlp.cliSpans`, which this SDK's middleware sends,
-and the event's `cli` (SHA-256
-`e2d8a086a7c54df63e8978bdbffa7bd79d80cae9d6c9d9cc6275ca7bc5b92468`).
+the event's `cli`, and `gatewayCall` (the signed Agent Gateway assertion,
+negative verification vectors, and trace/baggage/`_meta` propagation cases)
+(SHA-256
+`0d4071eba6a9b76a02e59c561f856e496d5b43e7a041cd3ece4c5aee3f0d5120`).
 
 An event's `session.source` says where a site's edge got a session id. This SDK
 sends no such event: it sends the hash of an MCP or CLI session on its spans, and
