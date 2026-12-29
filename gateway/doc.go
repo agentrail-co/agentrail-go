@@ -30,6 +30,19 @@
 // Outbound helpers never forward Authorization or
 // X-Agentrail-Gateway-Assertion headers.
 //
+// [Verifier.Verify] checks X-Agentrail-Gateway-Assertion first and fails closed
+// on any invalid token (including any wrong typ). It falls back to
+// Authorization: Bearer only when X-Agentrail-Gateway-Assertion is absent,
+// treating non-gw+jwt Bearer tokens (such as opaque application tokens or an
+// application's own OAuth/OIDC JWTs with typ "JWT" or "at+jwt") as the
+// application's own credentials by returning (nil, nil).
+//
+// Send [OutboundHeaders] only to your own internal services, because baggage
+// carries customer and session identifiers (ar.*). Do not merge
+// [OutboundHeaders] onto an http.RoundTripper where OpenTelemetry HTTP
+// auto-instrumentation (such as otelhttp.NewTransport) already injects
+// traceparent, or outgoing requests will carry duplicate traceparent headers.
+//
 // This package uses only the Go standard library and OpenTelemetry API packages
 // (trace, baggage, propagation); it does not depend on the OpenTelemetry SDK
 // or register any global providers.

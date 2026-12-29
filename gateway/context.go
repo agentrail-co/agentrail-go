@@ -16,8 +16,17 @@ import (
 )
 
 const (
-	maxBaggageBytes   = 8192
-	maxBaggageMembers = 64
+	maxBaggageBytes    = 8192
+	maxBaggageMembers  = 64
+	maxTracestateBytes = 512
+)
+
+type parentCarrier uint8
+
+const (
+	parentNone parentCarrier = iota
+	parentHTTP
+	parentMeta
 )
 
 // Caller describes the agent and customer associated with a gateway call.
@@ -58,6 +67,7 @@ type Call struct {
 	Tracestate string
 
 	spanContext   trace.SpanContext
+	parentSource  parentCarrier
 	callerBaggage []string
 }
 
@@ -75,11 +85,11 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 	proven := claims != nil && claims.AgentIdentityID != ""
 
 	var (
-		traceparent      string
-		tracestate       string
-		spanCtx          trace.SpanContext
-		selectedBaggage  string
-		selectedFromMeta bool
+		traceparent     string
+		tracestate      string
+		spanCtx         trace.SpanContext
+		parentSource    parentCarrier
+		selectedBaggage string
 	)
 
 	if metaTP, metaSC, ok := parseMetaTraceparent(meta); ok {
@@ -87,19 +97,15 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 		spanCtx = metaSC
 		tracestate = parseMetaTracestate(meta)
 		selectedBaggage, _ = metaString(meta, "baggage")
-		selectedFromMeta = true
-	} else if httpTP, httpSC, ok := parseHeaderTraceparent(headers); ok {
-		traceparent = httpTP
-		spanCtx = httpSC
-		tracestate = parseHeaderTracestate(headers)
-		selectedBaggage = joinedHeader(headers, "baggage")
+		parentSource = parentMeta
 	} else {
-		if metaBag, ok := metaString(meta, "baggage"); ok {
-			selectedBaggage = metaBag
-			selectedFromMeta = true
-		} else {
-			selectedBaggage = joinedHeader(headers, "baggage")
+		if httpTP, httpSC, ok := parseHeaderTraceparent(headers); ok {
+			traceparent = httpTP
+			spanCtx = httpSC
+			tracestate = parseHeaderTracestate(headers)
+			parentSource = parentHTTP
 		}
+		selectedBaggage = joinedHeader(headers, "baggage")
 	}
 
 	if spanCtx.IsValid() && tracestate != "" {
@@ -114,6 +120,7 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 	call.Traceparent = traceparent
 	call.Tracestate = tracestate
 	call.spanContext = spanCtx
+	call.parentSource = parentSource
 
 	if proven {
 		call.Claims = cloneClaims(claims)
@@ -125,19 +132,27 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 	call.callerBaggage = extractCallerBaggage(selectedBaggage, trusted)
 
 	if !proven {
-		call.Caller = readUnprovenCaller(selectedBaggage, meta, selectedFromMeta)
+		call.Caller = readUnprovenCaller(selectedBaggage)
 	}
 
 	return call
 }
 
-// Attach binds call, its W3C remote SpanContext, and its sanitized OpenTelemetry
+// Attach binds call, its W3C SpanContext, and its sanitized OpenTelemetry
 // Baggage onto ctx.
+//
+// When call's trace parent came from HTTP headers (not MCP _meta) and ctx
+// already carries a valid local (non-remote) span on the same trace (for
+// example one created by otelhttp middleware), Attach preserves that active
+// local span instead of overwriting it with the remote parent span context.
+// When the trace parent came from MCP _meta, Attach installs _meta's remote
+// span context so each batched message keeps its own parent.
 func Attach(ctx context.Context, call Call) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	stored := cloneCall(call)
+	stored.Tracestate = parseValidTracestate(stored.Tracestate)
 	if !stored.spanContext.IsValid() && stored.Traceparent != "" {
 		if sc, ok := parseTraceparent(stored.Traceparent); ok {
 			if stored.Tracestate != "" {
@@ -150,7 +165,11 @@ func Attach(ctx context.Context, call Call) context.Context {
 	}
 
 	ctx = context.WithValue(ctx, callContextKey{}, stored)
-	if stored.spanContext.IsValid() {
+	existing := trace.SpanContextFromContext(ctx)
+	preserveLocalSpan := stored.parentSource != parentMeta &&
+		existing.IsValid() && !existing.IsRemote() &&
+		existing.TraceID() == stored.spanContext.TraceID()
+	if stored.spanContext.IsValid() && !preserveLocalSpan {
 		ctx = trace.ContextWithRemoteSpanContext(ctx, stored.spanContext)
 	}
 	ctx = baggage.ContextWithBaggage(ctx, buildOTelBaggage(stored))
@@ -425,7 +444,7 @@ func baggageHasMismatch(raw string, expected map[string]string) bool {
 	return false
 }
 
-func readUnprovenCaller(selectedBaggage string, meta map[string]any, selectedFromMeta bool) *Caller {
+func readUnprovenCaller(selectedBaggage string) *Caller {
 	var caller Caller
 	if selectedBaggage != "" {
 		for _, part := range strings.Split(selectedBaggage, ",") {
@@ -449,28 +468,6 @@ func readUnprovenCaller(selectedBaggage string, meta map[string]any, selectedFro
 				caller.GrantID = val
 			case BaggageKeySession:
 				caller.SessionHash = val
-			}
-		}
-	}
-	if selectedFromMeta && len(meta) > 0 {
-		if caller.Subject == "" {
-			if s, ok := metaString(meta, BaggageKeyCustomer); ok {
-				caller.Subject = s
-			}
-		}
-		if caller.AgentIdentityID == "" {
-			if s, ok := metaString(meta, BaggageKeyAgent); ok {
-				caller.AgentIdentityID = s
-			}
-		}
-		if caller.GrantID == "" {
-			if s, ok := metaString(meta, BaggageKeyGrant); ok {
-				caller.GrantID = s
-			}
-		}
-		if caller.SessionHash == "" {
-			if s, ok := metaString(meta, BaggageKeySession); ok {
-				caller.SessionHash = s
 			}
 		}
 	}
@@ -498,11 +495,7 @@ func parseMetaTracestate(meta map[string]any) string {
 	if !ok {
 		return ""
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !isHeaderText(trimmed) {
-		return ""
-	}
-	return trimmed
+	return parseValidTracestate(raw)
 }
 
 func parseHeaderTraceparent(headers http.Header) (string, trace.SpanContext, bool) {
@@ -519,12 +512,23 @@ func parseHeaderTraceparent(headers http.Header) (string, trace.SpanContext, boo
 }
 
 func parseHeaderTracestate(headers http.Header) string {
-	joined := joinedHeader(headers, "tracestate")
-	trimmed := strings.TrimSpace(joined)
-	if trimmed == "" || !isHeaderText(trimmed) {
+	return parseValidTracestate(joinedHeader(headers, "tracestate"))
+}
+
+func parseValidTracestate(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxTracestateBytes || !isHeaderText(trimmed) {
 		return ""
 	}
-	return trimmed
+	parsed, err := trace.ParseTraceState(trimmed)
+	if err != nil {
+		return ""
+	}
+	out := parsed.String()
+	if out == "" || len(out) > maxTracestateBytes {
+		return ""
+	}
+	return out
 }
 
 func parseTraceparent(s string) (trace.SpanContext, bool) {
@@ -621,7 +625,7 @@ func canonicalMetaARKey(key string) (string, bool) {
 }
 
 func isTrimKeyRune(r rune) bool {
-	return r == '\ufeff' || unicode.IsSpace(r) || unicode.IsControl(r)
+	return unicode.IsSpace(r) || unicode.Is(unicode.C, r)
 }
 
 // encodeBaggageValue percent-encodes every byte outside ASCII [A-Za-z0-9] using

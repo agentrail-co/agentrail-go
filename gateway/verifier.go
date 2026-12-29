@@ -16,6 +16,7 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -41,6 +42,7 @@ const (
 	defaultClockSkew       = 30 * time.Second
 	defaultCacheTTL        = 60 * time.Second
 	defaultRefreshCooldown = 10 * time.Second
+	defaultFailureBackoff  = time.Second
 	defaultHTTPTimeout     = 5 * time.Second
 
 	minCacheControlTTL = 10 * time.Second
@@ -127,6 +129,8 @@ type Verifier struct {
 	keys               map[string]*ecdsa.PublicKey
 	expiresAt          time.Time
 	lastUnknownRefresh time.Time
+	lastFetchFailure   time.Time
+	lastFetchErr       error
 	inFlight           *jwksFlight
 }
 
@@ -202,11 +206,14 @@ func NewVerifier(cfg Config) (*Verifier, error) {
 //
 // It checks X-Agentrail-Gateway-Assertion first and falls back to
 // Authorization: Bearer <token> only when X-Agentrail-Gateway-Assertion is
-// absent. A Bearer token that is not a gateway assertion (for example an opaque
-// application token or a non-gw+jwt token) is treated as the application's own
-// credential and returns (nil, nil). When no gateway assertion is present,
-// Verify returns (nil, nil). When a gateway assertion is present and invalid,
-// Verify fails closed and returns a [*VerificationError].
+// absent. Any token in X-Agentrail-Gateway-Assertion (including one with a
+// wrong typ) fails closed with a [*VerificationError]. When falling back to
+// Authorization: Bearer, a token whose protected header does not declare
+// typ "gw+jwt" (for example an opaque application token or the application's
+// own OAuth/OIDC JWT with typ "JWT" or "at+jwt") is treated as the
+// application's own credential and returns (nil, nil). When no gateway
+// assertion is present, Verify returns (nil, nil). When a gateway assertion is
+// present and invalid, Verify fails closed and returns a [*VerificationError].
 func (v *Verifier) Verify(ctx context.Context, headers http.Header) (*VerifiedClaims, error) {
 	if assertionVals := headerValues(headers, AssertionHeader); len(assertionVals) > 0 {
 		if len(assertionVals) > 1 {
@@ -266,7 +273,7 @@ func (v *Verifier) VerifyToken(ctx context.Context, token string) (*VerifiedClai
 		return nil, &VerificationError{Code: ErrCodeMalformedToken, Message: "expected compact 3-segment JWS"}
 	}
 
-	headerBytes, err := base64.RawURLEncoding.DecodeString(headerB64)
+	headerBytes, err := base64.RawURLEncoding.Strict().DecodeString(headerB64)
 	if err != nil {
 		return nil, &VerificationError{Code: ErrCodeMalformedToken, Message: "invalid JWS header encoding"}
 	}
@@ -291,7 +298,7 @@ func (v *Verifier) VerifyToken(ctx context.Context, token string) (*VerifiedClai
 		return nil, &VerificationError{Code: ErrCodeMalformedToken, Message: "unsupported critical header extension"}
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(sigB64)
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(sigB64)
 	if err != nil || len(sigBytes) != es256SigBytes {
 		return nil, &VerificationError{Code: ErrCodeInvalidSignature, Message: "invalid ES256 signature encoding"}
 	}
@@ -313,7 +320,7 @@ func (v *Verifier) VerifyToken(ctx context.Context, token string) (*VerifiedClai
 		return nil, &VerificationError{Code: ErrCodeInvalidSignature, Message: "signature verification failed"}
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(payloadB64)
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(payloadB64)
 	if err != nil {
 		return nil, &VerificationError{Code: ErrCodeMalformedToken, Message: "invalid JWS payload encoding"}
 	}
@@ -438,87 +445,100 @@ func (v *Verifier) validateClaims(payload map[string]json.RawMessage) (*Verified
 }
 
 func (v *Verifier) lookupKey(ctx context.Context, kid string) (*ecdsa.PublicKey, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-		v.mu.Lock()
-		now := v.now()
-		cacheFresh := v.keys != nil && now.Before(v.expiresAt)
-		if cacheFresh {
-			if key, ok := v.keys[kid]; ok {
-				v.mu.Unlock()
-				return key, nil
-			}
-			if v.inFlight == nil && !v.lastUnknownRefresh.IsZero() && now.Sub(v.lastUnknownRefresh) < v.refreshCooldown {
-				v.mu.Unlock()
-				return nil, &VerificationError{Code: ErrCodeUnknownKey, Message: "unknown key id"}
-			}
-		}
-
-		if flight := v.inFlight; flight != nil {
+	v.mu.Lock()
+	now := v.now()
+	cacheFresh := v.keys != nil && now.Before(v.expiresAt)
+	if cacheFresh {
+		if key, ok := v.keys[kid]; ok {
 			v.mu.Unlock()
-			select {
-			case <-flight.done:
-				if flight.err != nil {
-					if (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) && ctx.Err() == nil {
-						continue
-					}
-					return nil, flight.err
-				}
-				if key, ok := flight.keys[kid]; ok {
-					return key, nil
-				}
-				return nil, &VerificationError{Code: ErrCodeUnknownKey, Message: "unknown key id"}
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+			return key, nil
 		}
+		if v.inFlight == nil && !v.lastUnknownRefresh.IsZero() && now.Sub(v.lastUnknownRefresh) < v.refreshCooldown {
+			v.mu.Unlock()
+			return nil, &VerificationError{Code: ErrCodeUnknownKey, Message: "unknown key id"}
+		}
+	} else if v.inFlight == nil && !v.lastFetchFailure.IsZero() && now.Sub(v.lastFetchFailure) < defaultFailureBackoff {
+		lastErr := v.lastFetchErr
+		v.mu.Unlock()
+		return nil, &VerificationError{
+			Code:    ErrCodeJWKSFetch,
+			Message: "JWKS refresh backed off after recent failure",
+			Err:     lastErr,
+		}
+	}
 
+	flight := v.inFlight
+	if flight == nil {
 		unknownTriggered := cacheFresh
-		prevUnknownRefresh := v.lastUnknownRefresh
 		if unknownTriggered {
 			v.lastUnknownRefresh = now
 		}
-		flight := &jwksFlight{done: make(chan struct{})}
+		flight = &jwksFlight{done: make(chan struct{})}
 		v.inFlight = flight
-		v.mu.Unlock()
 
-		keys, err := v.completeFlight(ctx, flight, kid, unknownTriggered, prevUnknownRefresh)
-		if err != nil {
-			return nil, err
+		fetchTimeout := v.client.Timeout
+		if fetchTimeout <= 0 {
+			fetchTimeout = defaultHTTPTimeout
 		}
-		if key, ok := keys[kid]; ok {
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		go func() {
+			defer cancel()
+			v.runFlight(fetchCtx, flight, kid, unknownTriggered)
+		}()
+	}
+	v.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		if key, ok := flight.keys[kid]; ok {
 			return key, nil
 		}
 		return nil, &VerificationError{Code: ErrCodeUnknownKey, Message: "unknown key id"}
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
-func (v *Verifier) completeFlight(
-	ctx context.Context,
+func (v *Verifier) runFlight(
+	fetchCtx context.Context,
 	flight *jwksFlight,
 	kid string,
 	unknownTriggered bool,
-	prevUnknownRefresh time.Time,
-) (keys map[string]*ecdsa.PublicKey, err error) {
-	var ttl time.Duration
+) {
+	var (
+		keys map[string]*ecdsa.PublicKey
+		ttl  time.Duration
+		err  error
+	)
 	defer func() {
 		v.mu.Lock()
 		if err == nil && keys != nil {
 			fetchedAt := v.now()
 			v.keys = keys
 			v.expiresAt = fetchedAt.Add(ttl)
+			v.lastFetchFailure = time.Time{}
+			v.lastFetchErr = nil
 			if _, ok := keys[kid]; !ok {
 				v.lastUnknownRefresh = fetchedAt
 			}
 		} else {
-			if unknownTriggered && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-				v.lastUnknownRefresh = prevUnknownRefresh
+			if err == nil {
+				err = &VerificationError{Code: ErrCodeJWKSFetch, Message: "JWKS fetch aborted"}
 			}
-			if !unknownTriggered && v.keys != nil && !v.now().Before(v.expiresAt) {
-				v.keys = nil
+			if !unknownTriggered {
+				failedAt := v.now()
+				if v.keys != nil && !failedAt.Before(v.expiresAt) {
+					v.keys = nil
+				}
+				v.lastFetchFailure = failedAt
+				v.lastFetchErr = err
 			}
 		}
 		flight.keys = keys
@@ -530,8 +550,7 @@ func (v *Verifier) completeFlight(
 		v.mu.Unlock()
 	}()
 
-	keys, ttl, err = v.fetchJWKS(ctx)
-	return keys, err
+	keys, ttl, err = v.fetchJWKS(fetchCtx)
 }
 
 func (v *Verifier) fetchJWKS(ctx context.Context) (map[string]*ecdsa.PublicKey, time.Duration, error) {
@@ -543,9 +562,6 @@ func (v *Verifier) fetchJWKS(ctx context.Context) (map[string]*ecdsa.PublicKey, 
 
 	resp, err := v.client.Do(req)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, 0, ctxErr
-		}
 		return nil, 0, &VerificationError{Code: ErrCodeJWKSFetch, Message: "failed to fetch JWKS", Err: err}
 	}
 	defer resp.Body.Close()
@@ -562,9 +578,6 @@ func (v *Verifier) fetchJWKS(ctx context.Context) (map[string]*ecdsa.PublicKey, 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes+1))
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, 0, ctxErr
-		}
 		return nil, 0, &VerificationError{Code: ErrCodeJWKSFetch, Message: "failed to read JWKS body", Err: err}
 	}
 	if len(body) > maxJWKSBytes {
@@ -628,11 +641,11 @@ func parseJWKS(body []byte) (map[string]*ecdsa.PublicKey, error) {
 		if !isBase64URL(entry.X) || !isBase64URL(entry.Y) {
 			continue
 		}
-		xBytes, err := base64.RawURLEncoding.DecodeString(entry.X)
+		xBytes, err := base64.RawURLEncoding.Strict().DecodeString(entry.X)
 		if err != nil || len(xBytes) != p256CoordBytes {
 			continue
 		}
-		yBytes, err := base64.RawURLEncoding.DecodeString(entry.Y)
+		yBytes, err := base64.RawURLEncoding.Strict().DecodeString(entry.Y)
 		if err != nil || len(yBytes) != p256CoordBytes {
 			continue
 		}
@@ -731,10 +744,25 @@ func validateJWKSURL(raw string) error {
 	if err != nil {
 		return errors.New("must be a valid HTTP(S) URL")
 	}
-	if (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" || strings.Contains(raw, "#") {
+	host := u.Hostname()
+	if (u.Scheme != "https" && u.Scheme != "http") || host == "" || u.User != nil || u.Fragment != "" || strings.Contains(raw, "#") {
 		return errors.New("must be an absolute HTTP(S) URL without userinfo or fragment")
 	}
+	if u.Scheme == "http" && !isLoopbackHost(host) {
+		return errors.New("must use https unless targeting a loopback host (localhost, 127.0.0.1, ::1)")
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr == netip.MustParseAddr("127.0.0.1") || addr == netip.MustParseAddr("::1")
 }
 
 func canonicalOrigin(u *url.URL) string {
@@ -793,7 +821,7 @@ func looksLikeGatewayAssertion(token string) bool {
 	if !ok || headerB64 == "" || payloadB64 == "" || len(headerB64) > maxHeaderPeekSize || !isBase64URL(headerB64) {
 		return false
 	}
-	headerBytes, err := base64.RawURLEncoding.DecodeString(headerB64)
+	headerBytes, err := base64.RawURLEncoding.Strict().DecodeString(headerB64)
 	if err != nil {
 		return false
 	}

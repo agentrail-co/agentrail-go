@@ -25,6 +25,7 @@ import (
 	"github.com/agentrail-co/agentrail-go/gateway"
 	"go.opentelemetry.io/otel/baggage"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 )
@@ -472,18 +473,35 @@ func TestVerifyHeaderPrecedenceAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("customer own JWT with typ at+jwt in Authorization returns nil nil", func(t *testing.T) {
+	t.Run("customer own JWT with typ at+jwt or JWT in Authorization returns nil nil", func(t *testing.T) {
 		var wrongTypToken string
 		for _, tok := range c.InvalidTokens {
 			if tok.Name == "wrong_typ" {
 				wrongTypToken = tok.Token
 			}
 		}
+		for _, tok := range []string{
+			wrongTypToken,
+			newSyntheticKey(t, "cust").sign(t, map[string]any{"alg": "ES256", "typ": "JWT", "kid": "cust"}, baseClaims(c.NowUnixSeconds)),
+			newSyntheticKey(t, "cust2").sign(t, map[string]any{"alg": "ES256", "kid": "cust2"}, baseClaims(c.NowUnixSeconds)),
+		} {
+			h := http.Header{}
+			h.Set("Authorization", "Bearer "+tok)
+			claims, err := v.Verify(context.Background(), h)
+			if err != nil || claims != nil {
+				t.Fatalf("expected customer bearer JWT to return (nil, nil), got (%+v, %v)", claims, err)
+			}
+		}
+	})
+
+	t.Run("uppercase GW+JWT in Authorization fails closed with typ error", func(t *testing.T) {
+		tok := newSyntheticKey(t, "upper").sign(t, map[string]any{"alg": "ES256", "typ": "GW+JWT", "kid": "upper"}, baseClaims(c.NowUnixSeconds))
 		h := http.Header{}
-		h.Set("Authorization", "Bearer "+wrongTypToken)
+		h.Set("Authorization", "Bearer "+tok)
 		claims, err := v.Verify(context.Background(), h)
-		if err != nil || claims != nil {
-			t.Fatalf("expected customer at+jwt bearer to return (nil, nil), got (%+v, %v)", claims, err)
+		var verr *gateway.VerificationError
+		if !errors.As(err, &verr) || verr.Code != gateway.ErrCodeInvalidType || claims != nil {
+			t.Fatalf("expected ErrCodeInvalidType for uppercase GW+JWT, got (%+v, %v)", claims, err)
 		}
 	})
 
@@ -1311,14 +1329,14 @@ func TestHardeningAndImmutability(t *testing.T) {
 		}
 	})
 
-	t.Run("leader cancellation lets surviving waiter succeed", func(t *testing.T) {
+	t.Run("leader cancellation lets detached singleflight finish for surviving waiter", func(t *testing.T) {
 		var attempts atomic.Int32
 		firstStarted := make(chan struct{})
+		release := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if attempts.Add(1) == 1 {
 				close(firstStarted)
-				<-r.Context().Done()
-				return
+				<-release
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(c.JWKS)
@@ -1354,6 +1372,8 @@ func TestHardeningAndImmutability(t *testing.T) {
 		}()
 		time.Sleep(15 * time.Millisecond)
 		cancelLeader()
+		time.Sleep(15 * time.Millisecond)
+		close(release)
 		wg.Wait()
 
 		if !errors.Is(leaderErr, context.Canceled) {
@@ -1361,6 +1381,9 @@ func TestHardeningAndImmutability(t *testing.T) {
 		}
 		if waiterErr != nil || waiterClaims == nil {
 			t.Fatalf("surviving waiter failed: claims=%+v err=%v", waiterClaims, waiterErr)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1 shared detached fetch", got)
 		}
 	})
 
@@ -1422,4 +1445,479 @@ func TestHardeningAndImmutability(t *testing.T) {
 			t.Fatalf("OutboundMeta ar.customer = %q, want raw string", meta[gateway.BaggageKeyCustomer])
 		}
 	})
+}
+
+// This fails if canceled unknown-kid calls bypass RefreshCooldown by rolling back
+// lastUnknownRefresh or binding JWKS fetches to the caller's request context.
+func TestCanceledUnknownKIDCallsRespectCooldown(t *testing.T) {
+	nowUnix := int64(1800000030)
+	now := time.Unix(nowUnix, 0).UTC()
+	key1 := newSyntheticKey(t, "kid-1")
+	keyUnknown := newSyntheticKey(t, "kid-unknown")
+
+	var fetchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fetchCount.Add(1)
+		if n > 1 {
+			select {
+			case <-time.After(30 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		body, _ := json.Marshal(map[string]any{"keys": []map[string]any{key1.jwk()}})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	v, err := gateway.NewVerifier(gateway.Config{
+		Issuer:          "https://acme.agents.example.test",
+		Audience:        "https://api.example.com",
+		JWKSURL:         srv.URL + gateway.JWKSPath,
+		RefreshCooldown: 10 * time.Second,
+		HTTPClient:      &http.Client{Timeout: 200 * time.Millisecond},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm the cache with key1 (fetch #1).
+	tok1 := key1.sign(t, map[string]any{"alg": "ES256", "typ": "gw+jwt", "kid": key1.kid}, baseClaims(nowUnix))
+	if _, err := v.VerifyToken(context.Background(), tok1); err != nil {
+		t.Fatalf("warm cache VerifyToken failed: %v", err)
+	}
+	if fetchCount.Load() != 1 {
+		t.Fatalf("warm fetch count = %d, want 1", fetchCount.Load())
+	}
+
+	// Send 20 unknown-kid calls whose request contexts cancel quickly.
+	// At most 1 refresh (total fetches <= 2) may occur inside the 10s cooldown.
+	tokUnknown := keyUnknown.sign(t, map[string]any{"alg": "ES256", "typ": "gw+jwt", "kid": keyUnknown.kid}, baseClaims(nowUnix))
+	for range 20 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, _ = v.VerifyToken(ctx, tokUnknown)
+		cancel()
+	}
+	// Let the single detached refresh finish cleanly before closing the server.
+	time.Sleep(60 * time.Millisecond)
+
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("total JWKS fetches after 20 canceled unknown-kid calls = %d, want 2 (1 warm + 1 cooldown-limited refresh)", got)
+	}
+}
+
+// This fails if concurrent callers waiting on a timing-out JWKS fetch retry
+// sequentially instead of sharing a single detached fetch.
+func TestSlowJWKSWaitersShareSingleTimeout(t *testing.T) {
+	nowUnix := int64(1800000030)
+	key1 := newSyntheticKey(t, "kid-1")
+
+	var fetchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	v, err := gateway.NewVerifier(gateway.Config{
+		Issuer:     "https://acme.agents.example.test",
+		Audience:   "https://api.example.com",
+		JWKSURL:    srv.URL + gateway.JWKSPath,
+		HTTPClient: &http.Client{Timeout: 80 * time.Millisecond},
+		Now:        func() time.Time { return time.Unix(nowUnix, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok := key1.sign(t, map[string]any{"alg": "ES256", "typ": "gw+jwt", "kid": key1.kid}, baseClaims(nowUnix))
+
+	const callers = 10
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	start := time.Now()
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = v.VerifyToken(context.Background(), tok)
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("concurrent slow JWKS fetches = %d, want 1", got)
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("concurrent slow JWKS took %v, expected ~1 timeout duration (<400ms)", elapsed)
+	}
+	for i, err := range errs {
+		var verr *gateway.VerificationError
+		if !errors.As(err, &verr) || verr.Code != gateway.ErrCodeJWKSFetch {
+			t.Fatalf("caller %d: got err %v, want *VerificationError(jwks_fetch)", i, err)
+		}
+	}
+}
+
+// This fails if Attach clobbers an active local HTTP server span on the same
+// trace, or fails to switch to _meta's remote parent when _meta supplies traceparent.
+func TestAttachPreservesHTTPServerSpanAndOverridesForMetaParent(t *testing.T) {
+	c := loadGatewayContract(t)
+	v, _ := newContractVerifier(t, c, "", nil)
+	claims, err := v.VerifyToken(context.Background(), c.ValidToken.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const httpTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	const metaSameTraceTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01"
+
+	t.Run("preserves active local server span when parent came from HTTP", func(t *testing.T) {
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+		defer func() { _ = tp.Shutdown(context.Background()) }()
+
+		// Simulate otelhttp creating a local server span under the incoming HTTP traceparent.
+		tid, _ := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+		sid, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+		remoteParent := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			SpanID:     sid,
+			TraceFlags: trace.FlagsSampled,
+			Remote:     true,
+		})
+		serverCtx, serverSpan := tp.Tracer("http").Start(
+			trace.ContextWithRemoteSpanContext(context.Background(), remoteParent),
+			"http.server",
+		)
+
+		headers := http.Header{}
+		headers.Set("Traceparent", httpTP)
+		headers.Set("Tracestate", "vendor=http")
+		headers.Set("Baggage", "tenant=blue")
+
+		call := gateway.Read(headers, nil, claims)
+		attachedCtx := gateway.Attach(serverCtx, call)
+
+		gotSC := trace.SpanContextFromContext(attachedCtx)
+		if gotSC.SpanID() != serverSpan.SpanContext().SpanID() || gotSC.IsRemote() {
+			t.Fatalf("Attach clobbered local server span: got %s (remote=%v), want local %s",
+				gotSC.SpanID(), gotSC.IsRemote(), serverSpan.SpanContext().SpanID())
+		}
+
+		_, childSpan := tp.Tracer("app").Start(attachedCtx, "db.query")
+		childSpan.End()
+		serverSpan.End()
+
+		wantOutboundTP := fmt.Sprintf("00-%s-%s-%s", serverSpan.SpanContext().TraceID(), serverSpan.SpanContext().SpanID(), serverSpan.SpanContext().TraceFlags())
+		if got := gateway.OutboundHeaders(attachedCtx).Get("Traceparent"); got != wantOutboundTP {
+			t.Fatalf("OutboundHeaders Traceparent = %q, want server span %q", got, wantOutboundTP)
+		}
+		if got := baggage.FromContext(attachedCtx).Member(gateway.BaggageKeyCustomer).Value(); got != "example-subject" {
+			t.Fatalf("OTel baggage ar.customer = %q, want example-subject", got)
+		}
+
+		spans := exporter.GetSpans()
+		var childParent trace.SpanID
+		for _, s := range spans {
+			if s.Name == "db.query" {
+				childParent = s.Parent.SpanID()
+			}
+		}
+		if childParent != serverSpan.SpanContext().SpanID() {
+			t.Fatalf("db.query parent = %s, want local server span %s", childParent, serverSpan.SpanContext().SpanID())
+		}
+	})
+
+	t.Run("overrides active local server span when parent came from _meta", func(t *testing.T) {
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+		defer func() { _ = tp.Shutdown(context.Background()) }()
+
+		tid, _ := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+		sid, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+		remoteParent := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			SpanID:     sid,
+			TraceFlags: trace.FlagsSampled,
+			Remote:     true,
+		})
+		serverCtx, serverSpan := tp.Tracer("http").Start(
+			trace.ContextWithRemoteSpanContext(context.Background(), remoteParent),
+			"http.server",
+		)
+
+		headers := http.Header{}
+		headers.Set("Traceparent", httpTP)
+		meta := map[string]any{
+			"traceparent": metaSameTraceTP,
+			"tracestate":  "vendor=meta",
+			"baggage":     "tenant=green",
+		}
+
+		call := gateway.Read(headers, meta, claims)
+		attachedCtx := gateway.Attach(serverCtx, call)
+
+		gotSC := trace.SpanContextFromContext(attachedCtx)
+		if !gotSC.IsRemote() || gotSC.SpanID().String() != "b7ad6b7169203331" {
+			t.Fatalf("expected _meta remote parent b7ad6b7169203331, got %s (remote=%v)", gotSC.SpanID(), gotSC.IsRemote())
+		}
+
+		_, toolSpan := tp.Tracer("mcp").Start(attachedCtx, "mcp.tool")
+		toolSpan.End()
+		serverSpan.End()
+
+		spans := exporter.GetSpans()
+		var toolParent trace.SpanID
+		for _, s := range spans {
+			if s.Name == "mcp.tool" {
+				toolParent = s.Parent.SpanID()
+			}
+		}
+		if toolParent.String() != "b7ad6b7169203331" {
+			t.Fatalf("mcp.tool parent = %s, want _meta parent b7ad6b7169203331", toolParent)
+		}
+	})
+}
+
+// This fails if invisible Unicode format characters (such as U+200B zero-width
+// space) bypass ar.* key stripping or mismatch detection.
+func TestInvisibleUnicodeFormatCharsStrippedFromBaggage(t *testing.T) {
+	c := loadGatewayContract(t)
+	v, _ := newContractVerifier(t, c, "", nil)
+	claims, err := v.VerifyToken(context.Background(), c.ValidToken.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	headers := http.Header{}
+	headers.Set("Baggage", "tenant=blue,%E2%80%8Bar.session=evil,%E2%80%8Dar.customer=evil2")
+
+	// Unproven call: invisible-prefix ar.* entries must be stripped from outbound baggage.
+	unproven := gateway.Read(headers, nil, nil)
+	unprovenBag := gateway.OutboundHeaders(gateway.Attach(context.Background(), unproven)).Get("Baggage")
+	if unprovenBag != "tenant=blue" {
+		t.Fatalf("unproven outbound baggage = %q, want %q", unprovenBag, "tenant=blue")
+	}
+
+	// Proven call: invisible-prefix forged ar.* entries must trigger Mismatch and be stripped.
+	proven := gateway.Read(headers, nil, claims)
+	if !proven.Proven || !proven.Mismatch {
+		t.Fatalf("expected Proven=true Mismatch=true, got Proven=%v Mismatch=%v", proven.Proven, proven.Mismatch)
+	}
+	provenBag := gateway.OutboundHeaders(gateway.Attach(context.Background(), proven)).Get("Baggage")
+	if strings.Contains(provenBag, "evil") || strings.Contains(provenBag, "%E2%80%8B") {
+		t.Fatalf("invisible-prefix ar.* leaked into proven outbound baggage: %q", provenBag)
+	}
+}
+
+// This fails if Read mixes _meta.baggage or raw _meta ar.* keys when neither
+// _meta nor HTTP headers contain a valid traceparent.
+func TestNoValidTraceparentFallsBackToHTTPCarrierOnly(t *testing.T) {
+	t.Run("neither carrier has traceparent uses HTTP baggage only", func(t *testing.T) {
+		headers := http.Header{}
+		headers.Set("Baggage", "tenant=http,ar.customer=from%2Dhttp")
+		meta := map[string]any{
+			"baggage":     "tenant=meta,ar.customer=from%2Dmeta",
+			"ar.agent":    "raw-meta-agent",
+			"ar.customer": "raw-meta-customer",
+		}
+
+		call := gateway.Read(headers, meta, nil)
+		if call.Proven {
+			t.Fatal("expected Proven=false")
+		}
+		if call.Caller == nil || call.Caller.Subject != "from-http" || call.Caller.AgentIdentityID != "" {
+			t.Fatalf("Caller = %+v, want only Subject=from-http from HTTP baggage", call.Caller)
+		}
+		outBag := gateway.OutboundHeaders(gateway.Attach(context.Background(), call)).Get("Baggage")
+		if outBag != "tenant=http" {
+			t.Fatalf("outbound baggage = %q, want %q", outBag, "tenant=http")
+		}
+	})
+
+	t.Run("unproven meta parent ignores raw _meta ar.* keys when absent from _meta.baggage", func(t *testing.T) {
+		meta := map[string]any{
+			"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+			"baggage":     "tenant=meta",
+			"ar.customer": "raw-meta-customer",
+			"ar.agent":    "raw-meta-agent",
+		}
+
+		call := gateway.Read(nil, meta, nil)
+		if call.Proven {
+			t.Fatal("expected Proven=false")
+		}
+		if call.Caller != nil {
+			t.Fatalf("Caller = %+v, want nil when _meta.baggage has no ar.* members", call.Caller)
+		}
+		outBag := gateway.OutboundHeaders(gateway.Attach(context.Background(), call)).Get("Baggage")
+		if outBag != "tenant=meta" {
+			t.Fatalf("outbound baggage = %q, want %q", outBag, "tenant=meta")
+		}
+	})
+}
+
+// This fails if failed JWKS fetches with an empty or expired cache hammer the
+// JWKS endpoint without a short failure backoff.
+func TestJWKSFailureBackoffWhenCacheEmptyOrExpired(t *testing.T) {
+	c := loadGatewayContract(t)
+	now := time.Unix(c.NowUnixSeconds, 0).UTC()
+
+	var fetchCount atomic.Int32
+	var healthy atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchCount.Add(1)
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(c.JWKS)
+	}))
+	defer srv.Close()
+
+	v, err := gateway.NewVerifier(gateway.Config{
+		Issuer:   c.ExpectedIssuer,
+		Audience: c.ExpectedAudience,
+		JWKSURL:  srv.URL + gateway.JWKSPath,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5 calls within 500ms of a 503 failure must trigger only 1 HTTP fetch.
+	for i := range 5 {
+		now = time.Unix(c.NowUnixSeconds, 0).UTC().Add(time.Duration(i) * 100 * time.Millisecond)
+		_, err := v.VerifyToken(context.Background(), c.ValidToken.Token)
+		var verr *gateway.VerificationError
+		if !errors.As(err, &verr) || verr.Code != gateway.ErrCodeJWKSFetch {
+			t.Fatalf("call %d: got %v, want ErrCodeJWKSFetch", i, err)
+		}
+	}
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("JWKS fetches during 1s failure backoff = %d, want 1", got)
+	}
+
+	// Once 1s failure backoff elapses, a retry hits the endpoint and succeeds.
+	healthy.Store(true)
+	now = time.Unix(c.NowUnixSeconds, 0).UTC().Add(time.Second)
+	claims, err := v.VerifyToken(context.Background(), c.ValidToken.Token)
+	if err != nil || claims == nil {
+		t.Fatalf("expected recovery after failure backoff, got (%+v, %v)", claims, err)
+	}
+	if got := fetchCount.Load(); got != 2 {
+		t.Fatalf("JWKS fetches after backoff recovery = %d, want 2", got)
+	}
+}
+
+// This fails if NewVerifier accepts a non-loopback plain http:// JWKSURL or
+// rejects loopback http:// URLs.
+func TestJWKSURLPlainHTTPLoopbackOnly(t *testing.T) {
+	cases := []struct {
+		name    string
+		jwksURL string
+		wantErr bool
+	}{
+		{name: "https remote accepted", jwksURL: "https://jwks.example.com/.well-known/gateway-jwks.json", wantErr: false},
+		{name: "http localhost accepted", jwksURL: "http://localhost:8080/.well-known/gateway-jwks.json", wantErr: false},
+		{name: "http 127.0.0.1 accepted", jwksURL: "http://127.0.0.1:8080/.well-known/gateway-jwks.json", wantErr: false},
+		{name: "http ::1 accepted", jwksURL: "http://[::1]:8080/.well-known/gateway-jwks.json", wantErr: false},
+		{name: "http remote host rejected", jwksURL: "http://jwks.example.com/.well-known/gateway-jwks.json", wantErr: true},
+		{name: "http private IP rejected", jwksURL: "http://10.0.0.1/.well-known/gateway-jwks.json", wantErr: true},
+		{name: "http 127.0.0.2 rejected", jwksURL: "http://127.0.0.2:8080/.well-known/gateway-jwks.json", wantErr: true},
+		{name: "http localhost prefix host rejected", jwksURL: "http://localhost.example.com/jwks.json", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := gateway.NewVerifier(gateway.Config{
+				Issuer:   "https://acme.agents.example.test",
+				Audience: "https://api.example.com",
+				JWKSURL:  tc.jwksURL,
+			})
+			if tc.wantErr {
+				var cerr *gateway.ConfigError
+				if !errors.As(err, &cerr) {
+					t.Fatalf("expected *ConfigError for %q, got %v", tc.jwksURL, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.jwksURL, err)
+			}
+		})
+	}
+}
+
+// This fails if JWS segment decoding accepts non-canonical base64url with
+// non-zero trailing padding bits.
+func TestNonCanonicalBase64URLRejected(t *testing.T) {
+	c := loadGatewayContract(t)
+	v, _ := newContractVerifier(t, c, "", nil)
+
+	parts := strings.Split(c.ValidToken.Token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected token segments: %d", len(parts))
+	}
+	sig := parts[2]
+	// A 64-byte signature encodes to 86 base64url chars where the last char has
+	// 4 unused low bits. Flipping the lowest unused bit ('A' -> 'B') yields an
+	// identical decoded byte slice under non-strict decoding, which Strict() rejects.
+	if sig[len(sig)-1] != 'A' {
+		t.Fatalf("expected contract validToken signature to end in 'A', got %q", sig[len(sig)-1])
+	}
+	mutated := parts[0] + "." + parts[1] + "." + sig[:len(sig)-1] + "B"
+
+	claims, err := v.VerifyToken(context.Background(), mutated)
+	var verr *gateway.VerificationError
+	if !errors.As(err, &verr) || verr.Code != gateway.ErrCodeInvalidSignature || claims != nil {
+		t.Fatalf("expected ErrCodeInvalidSignature for non-canonical base64url, got (%+v, %v)", claims, err)
+	}
+}
+
+// This fails if invalid or oversized (>512 bytes) tracestate is retained or
+// forwarded verbatim.
+func TestTracestateValidatedAndSizeCapped(t *testing.T) {
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+	cases := []struct {
+		name       string
+		tracestate string
+		want       string
+	}{
+		{name: "valid single member", tracestate: "vendor=http", want: "vendor=http"},
+		{name: "valid multiple members", tracestate: "vendor=http,other=1", want: "vendor=http,other=1"},
+		{name: "oversized >512 bytes dropped", tracestate: "vendor=" + strings.Repeat("a", 510), want: ""},
+		{name: "uppercase key invalid dropped", tracestate: "VENDOR=http", want: ""},
+		{name: "missing equals invalid dropped", tracestate: "not-a-member", want: ""},
+		{name: "duplicate key invalid dropped", tracestate: "vendor=a,vendor=b", want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := http.Header{}
+			headers.Set("Traceparent", tp)
+			headers.Set("Tracestate", tc.tracestate)
+
+			call := gateway.Read(headers, nil, nil)
+			if call.Tracestate != tc.want {
+				t.Fatalf("call.Tracestate = %q, want %q", call.Tracestate, tc.want)
+			}
+			ctx := gateway.Attach(context.Background(), call)
+			if got := gateway.OutboundHeaders(ctx).Get("Tracestate"); got != tc.want {
+				t.Fatalf("OutboundHeaders Tracestate = %q, want %q", got, tc.want)
+			}
+			if got := gateway.OutboundMeta(ctx)["tracestate"]; got != tc.want {
+				t.Fatalf("OutboundMeta tracestate = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
