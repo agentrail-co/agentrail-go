@@ -2,7 +2,7 @@ module github.com/agentrail-co/agentrail-go
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/dunglas/httpsfv v1.1.2
