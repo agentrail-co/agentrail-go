@@ -92,14 +92,22 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 		selectedBaggage string
 	)
 
+	httpTP, httpSC, httpOK := parseHeaderTraceparent(headers)
 	if metaTP, metaSC, ok := parseMetaTraceparent(meta); ok {
 		traceparent = metaTP
 		spanCtx = metaSC
 		tracestate = parseMetaTracestate(meta)
 		selectedBaggage, _ = metaString(meta, "baggage")
-		parentSource = parentMeta
+		// For a single MCP message, the gateway repeats the HTTP traceparent in
+		// _meta; treat it as the HTTP request's parent so Attach preserves an
+		// active local server span (matching the Node and Python SDKs).
+		if httpOK && metaTP == httpTP {
+			parentSource = parentHTTP
+		} else {
+			parentSource = parentMeta
+		}
 	} else {
-		if httpTP, httpSC, ok := parseHeaderTraceparent(headers); ok {
+		if httpOK {
 			traceparent = httpTP
 			spanCtx = httpSC
 			tracestate = parseHeaderTracestate(headers)
@@ -141,12 +149,13 @@ func Read(headers http.Header, meta map[string]any, claims *VerifiedClaims) Call
 // Attach binds call, its W3C SpanContext, and its sanitized OpenTelemetry
 // Baggage onto ctx.
 //
-// When call's trace parent came from HTTP headers (not MCP _meta) and ctx
-// already carries a valid local (non-remote) span on the same trace (for
-// example one created by otelhttp middleware), Attach preserves that active
-// local span instead of overwriting it with the remote parent span context.
-// When the trace parent came from MCP _meta, Attach installs _meta's remote
-// span context so each batched message keeps its own parent.
+// When call's trace parent matches the HTTP request's parent (including a
+// single MCP message whose _meta repeats the HTTP traceparent) and ctx already
+// carries a valid local (non-remote) span on the same trace (for example one
+// created by otelhttp middleware), Attach preserves that active local span
+// instead of overwriting it with the remote parent span context. When MCP _meta
+// names a distinct trace parent, Attach installs _meta's remote span context so
+// each batched message keeps its own parent.
 func Attach(ctx context.Context, call Call) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
