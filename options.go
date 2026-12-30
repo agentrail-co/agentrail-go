@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 )
 
-const Version = "0.7.1"
+const Version = "0.8.0"
 
 type CollectorOptions struct {
 	Endpoint string
