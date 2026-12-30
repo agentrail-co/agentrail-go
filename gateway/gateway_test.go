@@ -1684,6 +1684,73 @@ func TestAttachPreservesHTTPServerSpanAndOverridesForMetaParent(t *testing.T) {
 			t.Fatalf("mcp.tool parent = %s, want _meta parent b7ad6b7169203331", toolParent)
 		}
 	})
+
+	// Fails if Read treats a single MCP message whose _meta repeats the HTTP
+	// traceparent as a distinct _meta parent and Attach clobbers the HTTP server span.
+	t.Run("preserves active local server span when _meta repeats HTTP traceparent", func(t *testing.T) {
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+		defer func() { _ = tp.Shutdown(context.Background()) }()
+
+		tid, _ := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+		sid, _ := trace.SpanIDFromHex("00f067aa0ba902b7")
+		remoteParent := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    tid,
+			SpanID:     sid,
+			TraceFlags: trace.FlagsSampled,
+			Remote:     true,
+		})
+		serverCtx, serverSpan := tp.Tracer("http").Start(
+			trace.ContextWithRemoteSpanContext(context.Background(), remoteParent),
+			"http.server",
+		)
+
+		headers := http.Header{}
+		headers.Set("Traceparent", httpTP)
+		headers.Set("Tracestate", "vendor=http")
+		headers.Set("Baggage", "tenant=blue")
+		meta := map[string]any{
+			"traceparent": httpTP,
+			"tracestate":  "vendor=meta",
+			"baggage":     "tenant=green",
+		}
+
+		call := gateway.Read(headers, meta, claims)
+		attachedCtx := gateway.Attach(serverCtx, call)
+
+		gotSC := trace.SpanContextFromContext(attachedCtx)
+		if gotSC.SpanID() != serverSpan.SpanContext().SpanID() || gotSC.IsRemote() {
+			t.Fatalf("Attach clobbered local server span: got %s (remote=%v), want local %s",
+				gotSC.SpanID(), gotSC.IsRemote(), serverSpan.SpanContext().SpanID())
+		}
+
+		_, toolSpan := tp.Tracer("mcp").Start(attachedCtx, "mcp.tool")
+		toolSpan.End()
+		serverSpan.End()
+
+		wantOutboundTP := fmt.Sprintf("00-%s-%s-%s", serverSpan.SpanContext().TraceID(), serverSpan.SpanContext().SpanID(), serverSpan.SpanContext().TraceFlags())
+		if got := gateway.OutboundHeaders(attachedCtx).Get("Traceparent"); got != wantOutboundTP {
+			t.Fatalf("OutboundHeaders Traceparent = %q, want server span %q", got, wantOutboundTP)
+		}
+		if got := gateway.OutboundMeta(attachedCtx)["traceparent"]; got != wantOutboundTP {
+			t.Fatalf("OutboundMeta traceparent = %q, want server span %q", got, wantOutboundTP)
+		}
+		// Carrier selection still keeps _meta's own baggage without mixing HTTP baggage.
+		if got := baggage.FromContext(attachedCtx).Member("tenant").Value(); got != "green" {
+			t.Fatalf("OTel baggage tenant = %q, want green", got)
+		}
+
+		spans := exporter.GetSpans()
+		var toolParent trace.SpanID
+		for _, s := range spans {
+			if s.Name == "mcp.tool" {
+				toolParent = s.Parent.SpanID()
+			}
+		}
+		if toolParent != serverSpan.SpanContext().SpanID() {
+			t.Fatalf("mcp.tool parent = %s, want local server span %s", toolParent, serverSpan.SpanContext().SpanID())
+		}
+	})
 }
 
 // This fails if invisible Unicode format characters (such as U+200B zero-width
