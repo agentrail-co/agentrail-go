@@ -53,6 +53,9 @@ func init() {
 	mcpspan.Handler = func(client any, ctx context.Context, parent mcpspan.Span, active bool, method, name string, meta mcpspan.Meta, run func(context.Context) error) error {
 		return client.(*Client).mcpHandler(ctx, parent, active, method, name, meta, run)
 	}
+	mcpspan.SetSession = func(client any, ctx context.Context, sessionID string) {
+		client.(*Client).mcpSetSession(ctx, sessionID)
+	}
 }
 
 // mcpMark carries an MCP span's attributes. They are kept here rather than on
@@ -132,6 +135,16 @@ func (c *Client) mcpMetaAttrs(m mcpspan.Meta) []attribute.KeyValue {
 		attrs = append(attrs, attribute.String("agentrail.mcp.session.id_hash", handoff.Hash(c.options.HashKey, m.SessionID)))
 	}
 	return attrs
+}
+func (c *Client) mcpSetSession(ctx context.Context, sessionID string) {
+	if c == nil || sessionID == "" || c.options.HashKey == "" || suppressed(ctx) || c.closed.Load() {
+		return
+	}
+	s := c.state(ctx)
+	if s == nil {
+		return
+	}
+	s.setMCPSession(handoff.Hash(c.options.HashKey, sessionID))
 }
 
 type noMCPSpan struct{}
