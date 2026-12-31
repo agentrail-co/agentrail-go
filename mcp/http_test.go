@@ -3,6 +3,7 @@ package mcp_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/agentrail-co/agentrail-go/internal/handoff"
 	agentrailmcp "github.com/agentrail-co/agentrail-go/mcp"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -385,8 +387,8 @@ func TestStreamableHTTPUnissuedSessionEmitsNoHashOnGetOrDelete(t *testing.T) {
 }
 
 // This fails if GET /mcp or DELETE /mcp emits agentrail.mcp.session.id_hash for
-// a server-issued Mcp-Session-Id when the handler returns status >= 400 (such as
-// 401 or 404), or if a 401 rejected DELETE drops a still-live session.
+// a server-issued Mcp-Session-Id when the handler returns a non-2xx status
+// (such as 307, 401 or 404), or if a 307/401 rejected DELETE drops a live session.
 func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -397,6 +399,11 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 	gated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodDelete {
 			if code := int(rejectStatus.Load()); code != 0 {
+				if code >= 300 && code < 400 {
+					w.Header().Set("Location", "/login")
+					w.WriteHeader(code)
+					return
+				}
 				http.Error(w, "rejected", code)
 				return
 			}
@@ -406,6 +413,32 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 	handler, wait := trackInflight(c.Middleware(agentrailmcp.Handler(c, gated)))
 	app := httptest.NewServer(handler)
 	defer app.Close()
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	sendNoRedirect := func(method, session, accept string) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, app.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session != "" {
+			req.Header.Set("Mcp-Session-Id", session)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode
+	}
 
 	initialize := map[string]any{
 		"protocolVersion": "2025-11-25",
@@ -417,20 +450,22 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 		t.Fatalf("initialize: status %d, session %q", status, issued)
 	}
 
-	for _, code := range []int{http.StatusUnauthorized, http.StatusNotFound} {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusUnauthorized, http.StatusNotFound} {
 		rejectStatus.Store(int32(code))
-		if got := sendEmpty(t, ctx, http.MethodGet, app.URL, issued, "text/event-stream"); got != code {
+		if got := sendNoRedirect(http.MethodGet, issued, "text/event-stream"); got != code {
 			t.Fatalf("GET status %d, want %d", got, code)
 		}
 	}
-	// A 401 rejected DELETE emits no hash and keeps the still-live session tracked.
-	rejectStatus.Store(http.StatusUnauthorized)
-	if got := sendEmpty(t, ctx, http.MethodDelete, app.URL, issued, ""); got != http.StatusUnauthorized {
-		t.Fatalf("DELETE 401 status %d", got)
+	// A 307 redirect or 401 rejected DELETE emits no hash and keeps the still-live session tracked.
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusUnauthorized} {
+		rejectStatus.Store(int32(code))
+		if got := sendNoRedirect(http.MethodDelete, issued, ""); got != code {
+			t.Fatalf("DELETE %d status %d", code, got)
+		}
 	}
 	// Once authorized, DELETE succeeds (204) and still records the session hash.
 	rejectStatus.Store(0)
-	if got := sendEmpty(t, ctx, http.MethodDelete, app.URL, issued, ""); got != http.StatusNoContent {
+	if got := sendNoRedirect(http.MethodDelete, issued, ""); got != http.StatusNoContent {
 		t.Fatalf("DELETE 204 status %d", got)
 	}
 
@@ -440,11 +475,11 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 		t.Fatalf("second initialize: status %d, session %q", status, issued2)
 	}
 	rejectStatus.Store(http.StatusNotFound)
-	if got := sendEmpty(t, ctx, http.MethodDelete, app.URL, issued2, ""); got != http.StatusNotFound {
+	if got := sendNoRedirect(http.MethodDelete, issued2, ""); got != http.StatusNotFound {
 		t.Fatalf("DELETE 404 status %d", got)
 	}
 	rejectStatus.Store(0)
-	if got := sendEmpty(t, ctx, http.MethodDelete, app.URL, issued2, ""); got != http.StatusNoContent {
+	if got := sendNoRedirect(http.MethodDelete, issued2, ""); got != http.StatusNoContent {
 		t.Fatalf("DELETE after 404 status %d", got)
 	}
 	wait()
@@ -454,12 +489,12 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 	wantHash1 := handoff.Hash("synthetic-key", issued)
 
 	gets := httpServerSpans(got, http.MethodGet)
-	if len(gets) != 2 {
-		t.Fatalf("got %d HTTP GET spans, want 2", len(gets))
+	if len(gets) != 3 {
+		t.Fatalf("got %d HTTP GET spans, want 3", len(gets))
 	}
 	for _, s := range gets {
 		code, ok := intValue(s, "http.response.status_code")
-		if !ok || code < 400 {
+		if !ok || code < 300 {
 			t.Fatalf("unexpected HTTP GET status %d (%v)", code, ok)
 		}
 		if has(s, sessionKey) {
@@ -468,8 +503,8 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 	}
 
 	deletes := httpServerSpans(got, http.MethodDelete)
-	if len(deletes) != 4 {
-		t.Fatalf("got %d HTTP DELETE spans, want 4", len(deletes))
+	if len(deletes) != 5 {
+		t.Fatalf("got %d HTTP DELETE spans, want 5", len(deletes))
 	}
 	matchedAuthorized := 0
 	for _, s := range deletes {
@@ -477,7 +512,7 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 		if !ok {
 			t.Fatalf("HTTP DELETE missing status: %v", s)
 		}
-		if code >= 400 {
+		if code >= 300 {
 			if has(s, sessionKey) {
 				t.Fatalf("rejected HTTP DELETE (%d) emitted session hash %q", code, attr(s, sessionKey))
 			}
@@ -490,7 +525,101 @@ func TestStreamableHTTPRejectedGetAndDeleteEmitNoSessionHash(t *testing.T) {
 		}
 	}
 	if matchedAuthorized != 1 {
-		t.Fatalf("authorized DELETE after 401 matched %d times, want 1", matchedAuthorized)
+		t.Fatalf("authorized DELETE after 307/401 matched %d times, want 1", matchedAuthorized)
+	}
+}
+
+// This fails if Handler stops remembering a server-issued Mcp-Session-Id before
+// POST initialize response headers leave the wire (in post's header callback)
+// or if capture stops observing implicit 200 OK via http.Flusher.Flush().
+func TestStreamableHTTPInitializeRememberedBeforeFlushCompletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, receiver := newCapture(t)
+
+	const issued = "flushed-before-post-return"
+	release := make(chan struct{})
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			if _, err := io.ReadAll(r.Body); err != nil {
+				t.Errorf("read POST body: %v", err)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Mcp-Session-Id", issued)
+			// Flush without an explicit WriteHeader or Write first: net/http
+			// commits 200 OK and sends headers to the client while this handler
+			// remains blocked on release.
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"synthetic-server\",\"version\":\"1.0\"}}}\n\n")
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ": ok\n\n")
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	handler, wait := trackInflight(c.Middleware(agentrailmcp.Handler(c, inner)))
+	app := httptest.NewServer(handler)
+	defer app.Close()
+
+	body, err := jsonrpc.EncodeMessage(rawRequest(t, 1, "initialize", map[string]any{
+		"protocolVersion": "2025-11-25",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "raw-client", "version": "1"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Accept", "application/json, text/event-stream")
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if postResp.StatusCode != http.StatusOK || postResp.Header.Get("Mcp-Session-Id") != issued {
+		close(release)
+		postResp.Body.Close()
+		t.Fatalf("POST status %d, session %q", postResp.StatusCode, postResp.Header.Get("Mcp-Session-Id"))
+	}
+
+	// While POST initialize is still blocked on release, issue GET /mcp using
+	// the flushed session ID.
+	if status := sendEmpty(t, ctx, http.MethodGet, app.URL, issued, "text/event-stream"); status != http.StatusOK {
+		close(release)
+		postResp.Body.Close()
+		t.Fatalf("GET status %d", status)
+	}
+	close(release)
+	if _, err := io.Copy(io.Discard, postResp.Body); err != nil {
+		postResp.Body.Close()
+		t.Fatal(err)
+	}
+	postResp.Body.Close()
+	wait()
+
+	got := spans(t, c, receiver)
+	sessionKey := key(t, "sessionHash")
+	wantHash := handoff.Hash("synthetic-key", issued)
+
+	initSpan := named1(t, byLayer(t, got, "transport"), "mcp.initialize")
+	if gotHash := attr(initSpan, sessionKey); gotHash != wantHash {
+		t.Fatalf("POST initialize session hash %q, want %q", gotHash, wantHash)
+	}
+	gets := httpServerSpans(got, http.MethodGet)
+	if len(gets) != 1 {
+		t.Fatalf("got %d HTTP GET spans, want 1", len(gets))
+	}
+	if gotHash := attr(gets[0], sessionKey); gotHash != wantHash {
+		t.Fatalf("HTTP GET session hash %q, want %q", gotHash, wantHash)
 	}
 }
 

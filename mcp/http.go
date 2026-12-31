@@ -253,30 +253,27 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 	}}
 	streaming := false
 	header := func(code int) {
-		var rememberID string
 		mu.Lock()
-		if status == 0 {
-			status = code
-			issued := w.Header().Get(sessionHeader)
-			switch {
-			case code == http.StatusNotFound:
-				t.setSession("") // not a session the server knows
-			case issued != "":
-				t.setSession(issued)
-				// Remember before the response headers leave the wire so a
-				// follow-up GET, POST or DELETE cannot race ahead of it.
-				if initialize && code < 300 {
-					remembered = true
-					rememberID = issued
-				}
+		defer mu.Unlock()
+		if status != 0 {
+			return
+		}
+		status = code
+		issued := w.Header().Get(sessionHeader)
+		switch {
+		case code == http.StatusNotFound:
+			t.setSession("") // not a session the server knows
+		case issued != "":
+			t.setSession(issued)
+			// Remember before the response headers leave the wire so a
+			// follow-up GET, POST or DELETE cannot race ahead of it.
+			if initialize && code < 300 {
+				remembered = true
+				h.remember(issued, t.snapshot())
 			}
-			media, _, _ := mime.ParseMediaType(w.Header().Get("Content-Type"))
-			streaming = media == "text/event-stream"
 		}
-		mu.Unlock()
-		if rememberID != "" {
-			h.remember(rememberID, t.snapshot())
-		}
+		media, _, _ := mime.ParseMediaType(w.Header().Get("Content-Type"))
+		streaming = media == "text/event-stream"
 	}
 	write := func(b []byte) {
 		mu.Lock()
@@ -299,6 +296,7 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 	}
 	h.next.ServeHTTP(capture(w, header, write), r.WithContext(ctx))
 	mu.Lock()
+	defer mu.Unlock()
 	if status == 0 {
 		status = http.StatusOK
 	}
@@ -307,16 +305,10 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 			t.respond(m, status)
 		}
 	}
-	var rememberID string
 	if !remembered && initialize && status < 300 {
 		if issued := w.Header().Get(sessionHeader); issued != "" {
-			remembered = true
-			rememberID = issued
+			h.remember(issued, t.snapshot())
 		}
-	}
-	mu.Unlock()
-	if rememberID != "" {
-		h.remember(rememberID, t.snapshot())
 	}
 }
 
@@ -405,16 +397,16 @@ func (h *httpCapture) stream(w http.ResponseWriter, r *http.Request) {
 	if code == 0 {
 		code = http.StatusOK
 	}
-	if issued && code < 400 {
+	if issued && code < 300 {
 		mcpspan.SetSession(h.client, r.Context(), requested)
 	}
 }
 
 // delete observes a Streamable HTTP session teardown. Only a server-issued
-// session ID whose teardown succeeded (< 400) is recorded on the HTTP entry
-// span. The session is forgotten when teardown succeeds or the server reports
-// 404 (session gone), and kept on other rejections (such as 401/403) so the
-// live session remains tracked.
+// session ID whose teardown succeeded (2xx) is recorded on the HTTP entry
+// span. The session is forgotten when teardown succeeds (< 300) or the server
+// reports 404 (session gone), and kept on redirects or other rejections (such
+// as 307/401/403) so a live session remains tracked.
 func (h *httpCapture) delete(w http.ResponseWriter, r *http.Request) {
 	requested := r.Header.Get(sessionHeader)
 	issued := h.hasSession(requested)
@@ -427,10 +419,10 @@ func (h *httpCapture) delete(w http.ResponseWriter, r *http.Request) {
 	if code == 0 {
 		code = http.StatusOK
 	}
-	if issued && code < 400 {
+	if issued && code < 300 {
 		mcpspan.SetSession(h.client, r.Context(), requested)
 	}
-	if requested != "" && (code < 400 || code == http.StatusNotFound) {
+	if requested != "" && (code < 300 || code == http.StatusNotFound) {
 		h.forget(requested)
 	}
 }
