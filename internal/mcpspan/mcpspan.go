@@ -92,3 +92,7 @@ var Transport func(client any, ctx context.Context, call Call) Span
 // a child of parent when one is given; no step when active (a transport
 // wrapper sees the call); otherwise the call's step.
 var Handler func(client any, ctx context.Context, parent Span, active bool, method, name string, meta Meta, run func(context.Context) error) error
+
+// SetSession records a server-issued MCP session ID as its keyed hash on the
+// current HTTP request's entry span. client is the *agentrail.Client.
+var SetSession func(client any, ctx context.Context, sessionID string)

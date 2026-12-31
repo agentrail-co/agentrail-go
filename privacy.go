@@ -161,6 +161,9 @@ func (c *Client) copySpan(s sdktrace.ReadOnlySpan, m spanMeta) sdktrace.ReadOnly
 		// nothing of the calls this server makes while answering it.
 		attrs = append(attrs, attribute.Bool("agentrail.ingress.verified", m.state.verified))
 		attrs = append(attrs, m.state.cli...)
+		if hash := m.state.mcpSessionHash(); hash != "" {
+			attrs = append(attrs, attribute.String("agentrail.mcp.session.id_hash", hash))
+		}
 	}
 	name := "backend.operation"
 	if v := original["http.request.method"]; v.Type() == attribute.STRING {

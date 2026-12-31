@@ -267,8 +267,10 @@ default) therefore run first and unchanged, and a request they refuse before
 or while reading the body has no transport span. A body over 64 MiB, possible
 only when the application raises that limit, is not recorded. `Handler` also
 observes the responses and event streams the SDK writes, preserving streaming
-and the writer's optional interfaces. It remembers the client
-metadata of the 4,096 most recent stateful sessions.
+and the writer's optional interfaces. It remembers the client metadata of the
+4,096 most recent stateful sessions, and attaches `agentrail.mcp.session.id_hash`
+to the HTTP entry span of stateful Streamable HTTP `GET` and `DELETE` requests
+carrying a server-issued `Mcp-Session-Id` whose response status is below 400.
 
 **Handler spans.** Wrap registration callbacks with `Tool`, `ToolHandler`,
 `Resource` or `Prompt`. Pass stable registration names, which name the

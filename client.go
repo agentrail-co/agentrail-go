@@ -40,12 +40,26 @@ type requestState struct {
 	// before the handler runs and never changed after. Only the request's
 	// entry span, our one server span in it, carries it.
 	cli []attribute.KeyValue
+	// Keyed hash of a server-issued Mcp-Session-Id observed on a Streamable
+	// HTTP GET or DELETE request (mcp/http.go). Guarded by mu; only the
+	// request's entry span carries it.
+	mcpSession string
 }
 
 func (s *requestState) principal() []attribute.KeyValue {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]attribute.KeyValue(nil), s.identity...)
+}
+func (s *requestState) setMCPSession(hash string) {
+	s.mu.Lock()
+	s.mcpSession = hash
+	s.mu.Unlock()
+}
+func (s *requestState) mcpSessionHash() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mcpSession
 }
 
 type mark struct {

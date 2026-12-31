@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	agentrail "github.com/agentrail-co/agentrail-go"
 	"github.com/agentrail-co/agentrail-go/internal/handoff"
@@ -57,11 +58,20 @@ func (h *httpCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		h.stream(w, r)
 	case http.MethodDelete:
-		h.next.ServeHTTP(w, r)
-		h.forget(r.Header.Get(sessionHeader))
+		h.delete(w, r)
 	default:
 		h.next.ServeHTTP(w, r)
 	}
+}
+
+func (h *httpCapture) hasSession(id string) bool {
+	if id == "" {
+		return false
+	}
+	h.mu.Lock()
+	_, ok := h.sessions[id]
+	h.mu.Unlock()
+	return ok
 }
 
 func (h *httpCapture) remember(id string, m mcpspan.Meta) {
@@ -210,6 +220,7 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 	key := headerKeyOf(r.Header)
 	var mu sync.Mutex // the SDK may write from its session goroutine
 	initialize := false
+	remembered := false
 	received := r.Context()
 	r.Body = &teeBody{ReadCloser: r.Body, done: func(data []byte) {
 		for _, m := range decode(data) {
@@ -242,21 +253,30 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 	}}
 	streaming := false
 	header := func(code int) {
+		var rememberID string
 		mu.Lock()
-		defer mu.Unlock()
-		if status != 0 {
-			return
+		if status == 0 {
+			status = code
+			issued := w.Header().Get(sessionHeader)
+			switch {
+			case code == http.StatusNotFound:
+				t.setSession("") // not a session the server knows
+			case issued != "":
+				t.setSession(issued)
+				// Remember before the response headers leave the wire so a
+				// follow-up GET, POST or DELETE cannot race ahead of it.
+				if initialize && code < 300 {
+					remembered = true
+					rememberID = issued
+				}
+			}
+			media, _, _ := mime.ParseMediaType(w.Header().Get("Content-Type"))
+			streaming = media == "text/event-stream"
 		}
-		status = code
-		issued := w.Header().Get(sessionHeader)
-		switch {
-		case code == http.StatusNotFound:
-			t.setSession("") // not a session the server knows
-		case issued != "":
-			t.setSession(issued)
+		mu.Unlock()
+		if rememberID != "" {
+			h.remember(rememberID, t.snapshot())
 		}
-		media, _, _ := mime.ParseMediaType(w.Header().Get("Content-Type"))
-		streaming = media == "text/event-stream"
 	}
 	write := func(b []byte) {
 		mu.Lock()
@@ -279,7 +299,6 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 	}
 	h.next.ServeHTTP(capture(w, header, write), r.WithContext(ctx))
 	mu.Lock()
-	defer mu.Unlock()
 	if status == 0 {
 		status = http.StatusOK
 	}
@@ -288,10 +307,16 @@ func (h *httpCapture) post(w http.ResponseWriter, r *http.Request) {
 			t.respond(m, status)
 		}
 	}
-	if initialize && status < 300 {
+	var rememberID string
+	if !remembered && initialize && status < 300 {
 		if issued := w.Header().Get(sessionHeader); issued != "" {
-			h.remember(issued, t.snapshot())
+			remembered = true
+			rememberID = issued
 		}
+	}
+	mu.Unlock()
+	if rememberID != "" {
+		h.remember(rememberID, t.snapshot())
 	}
 }
 
@@ -335,6 +360,8 @@ func (h *httpCapture) ssePost(w http.ResponseWriter, r *http.Request, t *tracker
 // stream follows a GET stream: a legacy SSE session, or a Streamable HTTP
 // session's stream of server messages.
 func (h *httpCapture) stream(w http.ResponseWriter, r *http.Request) {
+	requested := r.Header.Get(sessionHeader)
+	issued := h.hasSession(requested)
 	t := newTracker(h.client, mcpspan.Meta{})
 	sessionID := "" // guarded by the parser's lock
 	sse := &sseParser{}
@@ -367,9 +394,45 @@ func (h *httpCapture) stream(w http.ResponseWriter, r *http.Request) {
 		// just before it ended must not register a call nobody cleans up.
 		t.close()
 	}()
+	var status atomic.Int32
+	header := func(code int) {
+		status.CompareAndSwap(0, int32(code))
+	}
 	// An SSE session's handlers run in this request's context.
 	ctx := context.WithValue(r.Context(), activeKey{}, any(t))
-	h.next.ServeHTTP(capture(w, func(int) {}, sse.write), r.WithContext(ctx))
+	h.next.ServeHTTP(capture(w, header, sse.write), r.WithContext(ctx))
+	code := int(status.Load())
+	if code == 0 {
+		code = http.StatusOK
+	}
+	if issued && code < 400 {
+		mcpspan.SetSession(h.client, r.Context(), requested)
+	}
+}
+
+// delete observes a Streamable HTTP session teardown. Only a server-issued
+// session ID whose teardown succeeded (< 400) is recorded on the HTTP entry
+// span. The session is forgotten when teardown succeeds or the server reports
+// 404 (session gone), and kept on other rejections (such as 401/403) so the
+// live session remains tracked.
+func (h *httpCapture) delete(w http.ResponseWriter, r *http.Request) {
+	requested := r.Header.Get(sessionHeader)
+	issued := h.hasSession(requested)
+	var status atomic.Int32
+	header := func(code int) {
+		status.CompareAndSwap(0, int32(code))
+	}
+	h.next.ServeHTTP(capture(w, header, func([]byte) {}), r)
+	code := int(status.Load())
+	if code == 0 {
+		code = http.StatusOK
+	}
+	if issued && code < 400 {
+		mcpspan.SetSession(h.client, r.Context(), requested)
+	}
+	if requested != "" && (code < 400 || code == http.StatusNotFound) {
+		h.forget(requested)
+	}
 }
 
 // capture observes the status and body bytes the handler writes, without
@@ -395,6 +458,12 @@ func capture(w http.ResponseWriter, header func(int), write func([]byte)) http.R
 		Write: func(next httpsnoop.WriteFunc) httpsnoop.WriteFunc {
 			inner = next
 			return hooked
+		},
+		Flush: func(next httpsnoop.FlushFunc) httpsnoop.FlushFunc {
+			return func() {
+				header(http.StatusOK)
+				next()
+			}
 		},
 		ReadFrom: func(httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 			return func(src io.Reader) (int64, error) { return io.Copy(writerFunc(hooked), src) }
